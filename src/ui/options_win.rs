@@ -4,7 +4,7 @@ use crate::model::{
 };
 use crate::storage::{list_windows_vpn_connections, play_wav_sound, read_windows_system_proxy};
 use crate::ui::download_info_win::prompt_single_text;
-use crate::ui::state::{OptionsWinState, APP};
+use crate::ui::state::{OptionsWinState, APP, WHITE_BRUSH};
 use crate::ui::win32_util::{
     create_child, get_hinstance, get_window_text, lv_add_col, lv_insert_row, lv_set_subitem, rgb,
     set_window_text, to_wide,
@@ -33,6 +33,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 const BST_UNCHECKED: u32 = 0;
 const BST_CHECKED: u32 = 1;
+const BS_MULTILINE: u32 = 0x2000;
 const SS_RIGHT: u32 = 0x02;
 const SS_ICON: u32 = 0x03;
 const SS_ETCHEDHORZ: u32 = 0x10;
@@ -242,23 +243,23 @@ pub fn open_options_window(owner: HWND) {
         let ex_grid = LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES;
 
         // ============ TAB 0: General (exact match to tab_0.png) ============
-        let g_int = create_child(0, "STATIC", "Advanced browser integration is enabled", WS_CHILD, 108, 108, 214, 18, hwnd, 0, font);
+        let g_int = create_child(0, "STATIC", "Advanced browser integration is enabled", WS_CHILD | SS_RIGHT, 76, 108, 244, 18, hwnd, 0, font);
         let g_rst = create_child(0, "BUTTON", "Restart", WS_CHILD | BS_PUSHBUTTON as u32, 326, 104, 82, 24, hwnd, IDC_OP_GEN_RESTART, font);
-        let gen_startup = create_child(0, "BUTTON", "Launch Velocity on startup", WS_CHILD | BS_AUTOCHECKBOX as u32, 22, 138, 280, 18, hwnd, 0, font);
+        let gen_startup = create_child(0, "BUTTON", "Launch Velocity on startup", WS_CHILD | BS_AUTOCHECKBOX as u32, 22, 136, 280, 18, hwnd, 0, font);
         SendMessageW(gen_startup, BM_SETCHECK, if draft.general.launch_on_startup { BST_CHECKED } else { BST_UNCHECKED } as usize, 0);
-        let gen_clip = create_child(0, "BUTTON", "Automatically start downloading of URLs placed to clipboard", WS_CHILD | BS_AUTOCHECKBOX as u32, 22, 160, 388, 18, hwnd, 0, font);
+        let gen_clip = create_child(0, "BUTTON", "Automatically start downloading of URLs placed to clipboard", WS_CHILD | BS_AUTOCHECKBOX as u32, 22, 158, 388, 18, hwnd, 0, font);
         SendMessageW(gen_clip, BM_SETCHECK, if draft.general.auto_clipboard_download { BST_CHECKED } else { BST_UNCHECKED } as usize, 0);
 
-        let g_grp = create_child(0, "BUTTON", "Capture downloads from the following browsers:", WS_CHILD | BS_GROUPBOX as u32, 20, 190, 392, 212, hwnd, 0, font);
+        let g_grp = create_child(0, "BUTTON", "Capture downloads from the following browsers:", WS_CHILD | BS_GROUPBOX as u32, 20, 184, 392, 224, hwnd, 0, font);
         let gen_browsers_lv = create_child(
             0,
             &lv_cls,
             "",
             WS_CHILD | WS_BORDER | LVS_REPORT | LVS_NOCOLUMNHEADER | LVS_SINGLESEL,
             30,
-            210,
+            202,
             372,
-            118,
+            136,
             hwnd,
             0,
             font,
@@ -270,15 +271,15 @@ pub fn open_options_window(owner: HWND) {
             lv_insert_row(gen_browsers_lv, i as i32, name, -1);
             set_lv_checked(gen_browsers_lv, i, *chk);
         }
-        let g_add_br = create_child(0, "BUTTON", "Add browser...", WS_CHILD | BS_PUSHBUTTON as u32, 298, 334, 104, 24, hwnd, IDC_OP_GEN_ADD_BR, font);
-        let g_sep = create_child(0, "STATIC", "", WS_CHILD | SS_ETCHEDHORZ, 30, 364, 372, 2, hwnd, 0, font);
-        let g_kl = create_child(0, "STATIC", "Customize keys to prevent or force downloading with Velocity", WS_CHILD, 30, 374, 292, 18, hwnd, 0, font);
-        let g_kb = create_child(0, "BUTTON", "Keys...", WS_CHILD | BS_PUSHBUTTON as u32, 326, 370, 76, 24, hwnd, IDC_OP_GEN_KEYS, font);
+        let g_add_br = create_child(0, "BUTTON", "Add browser...", WS_CHILD | BS_PUSHBUTTON as u32, 298, 344, 104, 23, hwnd, IDC_OP_GEN_ADD_BR, font);
+        let g_sep = create_child(0, "STATIC", "", WS_CHILD | SS_ETCHEDHORZ, 30, 372, 372, 2, hwnd, 0, font);
+        let g_kl = create_child(0, "STATIC", "Customize keys to prevent or force downloading:", WS_CHILD | SS_RIGHT, 26, 382, 294, 18, hwnd, 0, font);
+        let g_kb = create_child(0, "BUTTON", "Keys...", WS_CHILD | BS_PUSHBUTTON as u32, 326, 378, 76, 23, hwnd, IDC_OP_GEN_KEYS, font);
 
-        let g_ml = create_child(0, "STATIC", "Customize Velocity menu items in context menu of browsers", WS_CHILD, 26, 418, 296, 18, hwnd, 0, font);
-        let g_mb = create_child(0, "BUTTON", "Edit...", WS_CHILD | BS_PUSHBUTTON as u32, 328, 414, 80, 24, hwnd, IDC_OP_GEN_CTX, font);
-        let g_pl = create_child(0, "STATIC", "Customize Velocity Download panels in browsers", WS_CHILD, 26, 448, 296, 18, hwnd, 0, font);
-        let g_pb = create_child(0, "BUTTON", "Edit...", WS_CHILD | BS_PUSHBUTTON as u32, 328, 444, 80, 24, hwnd, IDC_OP_GEN_PANEL, font);
+        let g_ml = create_child(0, "STATIC", "Customize Velocity items in browser context menu", WS_CHILD | SS_RIGHT, 20, 420, 304, 18, hwnd, 0, font);
+        let g_mb = create_child(0, "BUTTON", "Edit...", WS_CHILD | BS_PUSHBUTTON as u32, 330, 416, 78, 24, hwnd, IDC_OP_GEN_CTX, font);
+        let g_pl = create_child(0, "STATIC", "Customize Velocity Download panels in browsers", WS_CHILD | SS_RIGHT, 20, 449, 304, 18, hwnd, 0, font);
+        let g_pb = create_child(0, "BUTTON", "Edit...", WS_CHILD | BS_PUSHBUTTON as u32, 330, 445, 78, 24, hwnd, IDC_OP_GEN_PANEL, font);
         panels[0] = vec![
             g_int, g_rst, gen_startup, gen_clip, g_grp, gen_browsers_lv, g_add_br, g_sep,
             g_kl, g_kb, g_ml, g_mb, g_pl, g_pb,
@@ -410,7 +411,7 @@ pub fn open_options_window(owner: HWND) {
         ];
 
         // ============ TAB 3: Downloads (exact match to tab_3.png) ============
-        let dl_pl = create_child(0, "STATIC", "Customize \"Download progress\" dialog", WS_CHILD, 118, 106, 204, 18, hwnd, 0, font);
+        let dl_pl = create_child(0, "STATIC", "Customize \"Download progress\" dialog", WS_CHILD | SS_RIGHT, 82, 106, 240, 18, hwnd, 0, font);
         let dl_pb = create_child(0, "BUTTON", "Edit...", WS_CHILD | BS_PUSHBUTTON as u32, 328, 102, 80, 24, hwnd, IDC_OP_DL_PROG_EDIT, font);
 
         let dl_show_start = create_child(0, "BUTTON", "Show start download dialog", WS_CHILD | BS_AUTOCHECKBOX as u32, 22, 134, 300, 18, hwnd, IDC_OP_DL_SHOW_START, font);
@@ -453,7 +454,7 @@ pub fn open_options_window(owner: HWND) {
         let dl_ual = create_child(0, "STATIC", "User-Agent for manually added downloads:", WS_CHILD, 22, 376, 300, 16, hwnd, 0, font);
         let dl_ua_edit = create_child(0, "EDIT", &draft.downloads.manual_user_agent, WS_CHILD | WS_BORDER | ES_AUTOHSCROLL as u32, 22, 394, 386, 22, hwnd, 0, font);
         let dl_sep3 = create_child(0, "STATIC", "", WS_CHILD | SS_ETCHEDHORZ, 22, 424, 386, 2, hwnd, 0, font);
-        let dl_vl = create_child(0, "STATIC", "Virus checking settings", WS_CHILD, 184, 438, 140, 18, hwnd, 0, font);
+        let dl_vl = create_child(0, "STATIC", "Virus checking settings", WS_CHILD | SS_RIGHT, 160, 438, 162, 18, hwnd, 0, font);
         let dl_vb = create_child(0, "BUTTON", "Edit...", WS_CHILD | BS_PUSHBUTTON as u32, 328, 434, 80, 24, hwnd, IDC_OP_DL_VIRUS_EDIT, font);
 
         panels[3] = vec![
@@ -464,7 +465,7 @@ pub fn open_options_window(owner: HWND) {
 
         // ============ TAB 4: Connection (exact match to tab_4.png) ============
         let cn_grp = create_child(0, "BUTTON", "Max. connections number", WS_CHILD | BS_GROUPBOX as u32, 20, 102, 392, 222, hwnd, 0, font);
-        let cn_ml = create_child(0, "STATIC", "Default max. conn. number", WS_CHILD, 114, 126, 154, 18, hwnd, 0, font);
+        let cn_ml = create_child(0, "STATIC", "Default max. conn. number", WS_CHILD | SS_RIGHT, 100, 126, 166, 18, hwnd, 0, font);
         let conn_max_combo = create_child(0, "COMBOBOX", "", WS_CHILD | CBS_DROPDOWNLIST as u32, 272, 122, 108, 180, hwnd, 0, font);
         let c_opts = [1u32, 2, 4, 8, 16, 24, 32];
         let mut csel = 4usize;
@@ -479,8 +480,8 @@ pub fn open_options_window(owner: HWND) {
         let cn_exl = create_child(0, "STATIC", "Exceptions:", WS_CHILD, 32, 160, 100, 18, hwnd, 0, font);
         let conn_ex_lv = create_child(0, &lv_cls, "", WS_CHILD | WS_BORDER | LVS_REPORT | LVS_SINGLESEL, 32, 180, 282, 130, hwnd, 0, font);
         SendMessageW(conn_ex_lv, LVM_SETEXTENDEDLISTVIEWSTYLE, ex_grid as usize, ex_grid as isize);
-        lv_add_col(conn_ex_lv, 0, "Server", 204);
-        lv_add_col(conn_ex_lv, 1, "Number", 64);
+        lv_add_col(conn_ex_lv, 0, "Server", 198);
+        lv_add_col(conn_ex_lv, 1, "Number", 60);
         for (i, ex) in draft.connection.exceptions.iter().enumerate() {
             lv_insert_row(conn_ex_lv, i as i32, &ex.server, -1);
             lv_set_subitem(conn_ex_lv, i as i32, 1, &ex.max_connections.to_string(), -2);
@@ -492,10 +493,10 @@ pub fn open_options_window(owner: HWND) {
         let cn_lgrp = create_child(0, "BUTTON", "", WS_CHILD | BS_GROUPBOX as u32, 20, 344, 392, 108, hwnd, 0, font);
         let conn_lim_check = create_child(0, "BUTTON", "Download limits", WS_CHILD | BS_AUTOCHECKBOX as u32, 30, 340, 114, 18, hwnd, IDC_OP_LIM_CHK, font);
         SendMessageW(conn_lim_check, BM_SETCHECK, if draft.connection.download_limits_enabled { BST_CHECKED } else { BST_UNCHECKED } as usize, 0);
-        let cl_t1 = create_child(0, "STATIC", "Download no more than", WS_CHILD, 50, 370, 140, 18, hwnd, 0, font);
+        let cl_t1 = create_child(0, "STATIC", "Download no more than", WS_CHILD | SS_RIGHT, 36, 370, 152, 18, hwnd, 0, font);
         let conn_lim_mb = create_child(0, "EDIT", &draft.connection.limit_mb.to_string(), WS_CHILD | WS_BORDER | ES_AUTOHSCROLL as u32, 194, 367, 46, 22, hwnd, 0, font);
         let cl_t2 = create_child(0, "STATIC", "MBytes", WS_CHILD, 246, 370, 56, 18, hwnd, 0, font);
-        let cl_t3 = create_child(0, "STATIC", "every", WS_CHILD, 150, 396, 38, 18, hwnd, 0, font);
+        let cl_t3 = create_child(0, "STATIC", "every", WS_CHILD | SS_RIGHT, 136, 396, 52, 18, hwnd, 0, font);
         let conn_lim_hr = create_child(0, "EDIT", &draft.connection.limit_hours.to_string(), WS_CHILD | WS_BORDER | ES_AUTOHSCROLL as u32, 194, 393, 46, 22, hwnd, 0, font);
         let cl_t4 = create_child(0, "STATIC", "hours", WS_CHILD, 246, 396, 56, 18, hwnd, 0, font);
         let conn_lim_warn = create_child(0, "BUTTON", "Show warning before stopping downloads", WS_CHILD | BS_AUTOCHECKBOX as u32, 34, 422, 280, 18, hwnd, 0, font);
@@ -516,11 +517,11 @@ pub fn open_options_window(owner: HWND) {
             0,
             "BUTTON",
             "Use proxy/socks from a browser's request if there are download errors for the downloads intercepted from the browser",
-            WS_CHILD | BS_AUTOCHECKBOX as u32,
+            WS_CHILD | BS_AUTOCHECKBOX as u32 | BS_MULTILINE,
             24,
             124,
             382,
-            32,
+            34,
             hwnd,
             0,
             font,
@@ -582,8 +583,8 @@ pub fn open_options_window(owner: HWND) {
         // ============ TAB 6: Sites Logins (exact match to tab_6.png) ============
         let log_lv = create_child(0, &lv_cls, "", WS_CHILD | WS_BORDER | LVS_REPORT | LVS_SINGLESEL, 22, 102, 388, 326, hwnd, 0, font);
         SendMessageW(log_lv, LVM_SETEXTENDEDLISTVIEWSTYLE, ex_grid as usize, ex_grid as isize);
-        lv_add_col(log_lv, 0, "Site/path", 224);
-        lv_add_col(log_lv, 1, "User", 82);
+        lv_add_col(log_lv, 0, "Site/path", 216);
+        lv_add_col(log_lv, 1, "User", 80);
         lv_add_col(log_lv, 2, "Passw...", 68);
         for (i, lg) in draft.site_logins.iter().enumerate() {
             lv_insert_row(log_lv, i as i32, &lg.site, -1);
@@ -639,8 +640,8 @@ pub fn open_options_window(owner: HWND) {
         let snd_lv = create_child(0, &lv_cls, "", WS_CHILD | WS_BORDER | LVS_REPORT | LVS_SINGLESEL, 32, 124, 368, 254, hwnd, 0, font);
         let ex_snd = LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES;
         SendMessageW(snd_lv, LVM_SETEXTENDEDLISTVIEWSTYLE, ex_snd as usize, ex_snd as isize);
-        lv_add_col(snd_lv, 0, "Event", 196);
-        lv_add_col(snd_lv, 1, "Sound file", 160);
+        lv_add_col(snd_lv, 0, "Event", 190);
+        lv_add_col(snd_lv, 1, "Sound file", 158);
         let events = [
             ("Download complete", &draft.sounds.download_complete),
             ("Download failed", &draft.sounds.download_failed),
@@ -780,31 +781,47 @@ unsafe extern "system" fn options_proc(
 ) -> LRESULT {
     match msg {
         WM_CTLCOLORSTATIC => {
+            // Pure white matches Windows 10/11 ComCtl32 v6 SysTabControl32 interior!
+            // Uses lock-free thread-local WHITE_BRUSH so synchronous repaints NEVER double-borrow APP.
             let hdc = wparam as HDC;
-            SetBkColor(hdc, rgb(240, 240, 240));
+            SetBkColor(hdc, rgb(255, 255, 255));
             SetTextColor(hdc, rgb(20, 20, 20));
-            APP.with(|c| c.borrow().as_ref().map(|a| a.brush_bg as LRESULT).unwrap_or(0))
+            WHITE_BRUSH.with(|b| b.get() as LRESULT)
         }
         WM_NOTIFY => {
             let hdr = &*(lparam as *const NMHDR);
             if hdr.idFrom == IDC_OP_TAB && hdr.code == TCN_SELCHANGE {
-                APP.with(|c| {
+                // Extract all handles and update current_tab BEFORE calling ShowWindow/SetWindowTextW!
+                let switch_data = APP.with(|c| {
                     let mut opt = c.borrow_mut();
-                    let a = opt.as_mut().unwrap();
+                    let a = opt.as_mut()?;
                     let icons = a.icons.opt_icons;
-                    if let Some(ow) = a.options_win.as_mut() {
-                        let new_tab = (SendMessageW(ow.tab_ctrl, TCM_GETCURSEL, 0, 0) as usize).min(8);
-                        for h in &ow.panels[ow.current_tab as usize] {
+                    let ow = a.options_win.as_mut()?;
+                    let tab_ctrl = ow.tab_ctrl;
+                    let old_tab = ow.current_tab as usize;
+                    let old_panel = ow.panels[old_tab].clone();
+                    let header_title = ow.header_title;
+                    let header_icon = ow.header_icon;
+                    Some((tab_ctrl, old_tab, old_panel, ow.panels.clone(), header_title, header_icon, icons))
+                });
+                if let Some((tab_ctrl, old_tab, old_panel, all_panels, header_title, header_icon, icons)) = switch_data {
+                    let new_tab = (SendMessageW(tab_ctrl, TCM_GETCURSEL, 0, 0) as usize).min(8);
+                    if new_tab != old_tab {
+                        for h in &old_panel {
                             ShowWindow(*h, SW_HIDE);
                         }
-                        for h in &ow.panels[new_tab] {
+                        for h in &all_panels[new_tab] {
                             ShowWindow(*h, SW_SHOW);
                         }
-                        set_window_text(ow.header_title, HEADER_TITLES[new_tab]);
-                        SendMessageW(ow.header_icon, STM_SETICON, icons[new_tab] as usize, 0);
-                        ow.current_tab = new_tab as i32;
+                        set_window_text(header_title, HEADER_TITLES[new_tab]);
+                        SendMessageW(header_icon, STM_SETICON, icons[new_tab] as usize, 0);
+                        APP.with(|c| {
+                            if let Some(ow) = c.borrow_mut().as_mut().and_then(|a| a.options_win.as_mut()) {
+                                ow.current_tab = new_tab as i32;
+                            }
+                        });
                     }
-                });
+                }
             }
             0
         }
@@ -1100,16 +1117,16 @@ unsafe extern "system" fn options_proc(
                             set_window_text(ow.prx_host, &host);
                             set_window_text(ow.prx_port, &port);
                             set_window_text(ow.prx_pac_edit, &pac);
-                            let msg = if en {
-                                format!("Loaded Windows proxy: {host}:{port}")
-                            } else if !pac.is_empty() {
-                                format!("Loaded PAC script: {pac}")
-                            } else {
-                                "No system proxy is currently enabled in Windows.".to_string()
-                            };
-                            MessageBoxW(hwnd, to_wide(&msg).as_ptr(), to_wide("System Proxy").as_ptr(), MB_OK | MB_ICONINFORMATION);
                         }
                     });
+                    let msg = if en {
+                        format!("Loaded Windows proxy: {host}:{port}")
+                    } else if !pac.is_empty() {
+                        format!("Loaded PAC script: {pac}")
+                    } else {
+                        "No system proxy is currently enabled in Windows.".to_string()
+                    };
+                    MessageBoxW(hwnd, to_wide(&msg).as_ptr(), to_wide("System Proxy").as_ptr(), MB_OK | MB_ICONINFORMATION);
                 }
                 IDC_OP_PRX_RNONE | IDC_OP_PRX_RSYS | IDC_OP_PRX_RPAC | IDC_OP_PRX_RMAN => {
                     APP.with(|c| {
@@ -1352,6 +1369,10 @@ unsafe extern "system" fn options_proc(
 
                             // Dial Up / VPN
                             ow.draft.dial_up.enabled = SendMessageW(ow.du_enable, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
+                            let conn_name = get_window_text(ow.du_conn_combo);
+                            if !conn_name.is_empty() {
+                                ow.draft.dial_up.connection_name = conn_name;
+                            }
                             ow.draft.dial_up.username = get_window_text(ow.du_user);
                             ow.draft.dial_up.password = get_window_text(ow.du_pass);
                             ow.draft.dial_up.save_password = SendMessageW(ow.du_save_pw, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;

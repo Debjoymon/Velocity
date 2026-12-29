@@ -247,6 +247,8 @@ pub struct NativeApp {
 
 thread_local! {
     pub static APP: RefCell<Option<NativeApp>> = const { RefCell::new(None) };
+    pub static BG_BRUSH: std::cell::Cell<HBRUSH> = const { std::cell::Cell::new(null_mut()) };
+    pub static WHITE_BRUSH: std::cell::Cell<HBRUSH> = const { std::cell::Cell::new(null_mut()) };
 }
 
 impl NativeApp {
@@ -280,6 +282,8 @@ impl NativeApp {
         let brush_white = unsafe { CreateSolidBrush(rgb(255, 255, 255)) };
         let brush_toolbar = unsafe { CreateSolidBrush(rgb(245, 246, 247)) };
         let brush_shade = unsafe { CreateSolidBrush(rgb(198, 192, 204)) };
+        BG_BRUSH.with(|c| c.set(brush_bg));
+        WHITE_BRUSH.with(|c| c.set(brush_white));
 
         Self {
             runtime,
