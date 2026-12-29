@@ -1363,7 +1363,7 @@ mod tests {
 
     #[test]
     fn test_segment_partitioning_and_work_stealing() {
-        let total = 16_000_000u64;
+        let total = 32_000_000u64;
         let mut segs = create_initial_segments(total, 16);
         assert_eq!(segs.len(), 16);
         assert_eq!(segs.first().unwrap().start, 0);
@@ -1371,14 +1371,12 @@ mod tests {
         let sum: u64 = segs.iter().map(|s| s.len()).sum();
         assert_eq!(sum, total);
 
-        // Pretend segment 0 finished and segment 1 is still huge (2MB)
+        // Pretend segment 0 finished while remaining 2 MB segments are eligible for stealing
         segs[0].downloaded = segs[0].len();
-        segs[1].start = 1_000_000;
-        segs[1].end = 2_999_999; // 2 MB
-        segs[1].downloaded = 0;
 
         let stolen = steal_segment(&mut segs);
         assert!(stolen.is_some());
+        assert_eq!(segs.len(), 17);
         let sum_after: u64 = segs.iter().map(|s| s.len()).sum();
         assert_eq!(sum_after, total);
     }
