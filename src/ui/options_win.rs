@@ -4,7 +4,7 @@ use crate::model::{
 };
 use crate::storage::{list_windows_vpn_connections, play_wav_sound, read_windows_system_proxy};
 use crate::ui::download_info_win::prompt_single_text;
-use crate::ui::state::{OptionsWinState, APP, WHITE_BRUSH};
+use crate::ui::state::{OptionsWinState, APP, TAB_BG_BRUSH};
 use crate::ui::win32_util::{
     create_child, get_hinstance, get_window_text, lv_add_col, lv_insert_row, lv_set_subitem, rgb,
     set_window_text, to_wide,
@@ -425,7 +425,7 @@ pub fn open_options_window(owner: HWND) {
         let dl_note = create_child(0, "STATIC", "Note: These settings don't relate to queue processing", WS_CHILD, 34, 198, 356, 16, hwnd, 0, font);
         let dl_sep1 = create_child(0, "STATIC", "", WS_CHILD | SS_ETCHEDHORZ, 22, 218, 386, 2, hwnd, 0, font);
 
-        let dl_start_while = create_child(0, "BUTTON", "Start downloading immediately while displaying \"Download File Info\" dialog", WS_CHILD | BS_AUTOCHECKBOX as u32, 22, 226, 392, 18, hwnd, 0, font);
+        let dl_start_while = create_child(0, "BUTTON", "Start downloading immediately while showing \"Download File Info\"", WS_CHILD | BS_AUTOCHECKBOX as u32, 22, 226, 386, 18, hwnd, 0, font);
         SendMessageW(dl_start_while, BM_SETCHECK, if draft.downloads.start_while_info_shown { BST_CHECKED } else { BST_UNCHECKED } as usize, 0);
         let dl_q_later = create_child(0, "BUTTON", "Show queue selection panel on pressing \"Download Later\" button", WS_CHILD | BS_AUTOCHECKBOX as u32, 22, 248, 392, 18, hwnd, 0, font);
         SendMessageW(dl_q_later, BM_SETCHECK, if draft.downloads.show_queue_on_later { BST_CHECKED } else { BST_UNCHECKED } as usize, 0);
@@ -640,8 +640,8 @@ pub fn open_options_window(owner: HWND) {
         let snd_lv = create_child(0, &lv_cls, "", WS_CHILD | WS_BORDER | LVS_REPORT | LVS_SINGLESEL, 32, 124, 368, 254, hwnd, 0, font);
         let ex_snd = LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES;
         SendMessageW(snd_lv, LVM_SETEXTENDEDLISTVIEWSTYLE, ex_snd as usize, ex_snd as isize);
-        lv_add_col(snd_lv, 0, "Event", 190);
-        lv_add_col(snd_lv, 1, "Sound file", 158);
+        lv_add_col(snd_lv, 0, "Event", 222);
+        lv_add_col(snd_lv, 1, "Sound file", 140);
         let events = [
             ("Download complete", &draft.sounds.download_complete),
             ("Download failed", &draft.sounds.download_failed),
@@ -781,12 +781,12 @@ unsafe extern "system" fn options_proc(
 ) -> LRESULT {
     match msg {
         WM_CTLCOLORSTATIC => {
-            // Pure white matches Windows 10/11 ComCtl32 v6 SysTabControl32 interior!
-            // Uses lock-free thread-local WHITE_BRUSH so synchronous repaints NEVER double-borrow APP.
+            // Exact Windows 10/11 ComCtl32 v6 SysTabControl32 interior RGB(249,249,249)!
+            // Uses lock-free thread-local TAB_BG_BRUSH so synchronous repaints NEVER double-borrow APP.
             let hdc = wparam as HDC;
-            SetBkColor(hdc, rgb(255, 255, 255));
+            SetBkColor(hdc, rgb(249, 249, 249));
             SetTextColor(hdc, rgb(20, 20, 20));
-            WHITE_BRUSH.with(|b| b.get() as LRESULT)
+            TAB_BG_BRUSH.with(|b| b.get() as LRESULT)
         }
         WM_NOTIFY => {
             let hdr = &*(lparam as *const NMHDR);
