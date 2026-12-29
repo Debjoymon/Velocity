@@ -136,3 +136,128 @@ pub fn run_completion_power_action(mode: ShutdownMode) {
         let _ = mode;
     }
 }
+
+#[cfg(windows)]
+pub fn read_windows_system_proxy() -> (bool, String, String, String) {
+    use winreg::enums::*;
+    use winreg::RegKey;
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    if let Ok(key) = hkcu.open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings") {
+        let enable: u32 = key.get_value("ProxyEnable").unwrap_or(0);
+        let server: String = key.get_value("ProxyServer").unwrap_or_default();
+        let pac: String = key.get_value("AutoConfigURL").unwrap_or_default();
+        let mut host = String::new();
+        let mut port = String::new();
+        if !server.is_empty() {
+            let first = server.split(';').next().unwrap_or(&server);
+            let stripped = first.split('=').last().unwrap_or(first);
+            if let Some((h, p)) = stripped.rsplit_once(':') {
+                host = h.trim().to_string();
+                port = p.trim().to_string();
+            } else {
+                host = stripped.trim().to_string();
+            }
+        }
+        return (enable != 0, host, port, pac);
+    }
+    (false, String::new(), String::new(), String::new())
+}
+
+#[cfg(not(windows))]
+pub fn read_windows_system_proxy() -> (bool, String, String, String) {
+    (false, String::new(), String::new(), String::new())
+}
+
+#[cfg(windows)]
+pub fn list_windows_vpn_connections() -> Vec<String> {
+    let mut list = Vec::new();
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let pbk = PathBuf::from(appdata)
+            .join("Microsoft")
+            .join("Network")
+            .join("Connections")
+            .join("Pbk")
+            .join("rasphone.pbk");
+        if let Ok(txt) = std::fs::read_to_string(pbk) {
+            for line in txt.lines() {
+                let t = line.trim();
+                if t.starts_with('[') && t.ends_with(']') && t.len() > 2 {
+                    list.push(t[1..t.len() - 1].to_string());
+                }
+            }
+        }
+    }
+    list
+}
+
+#[cfg(not(windows))]
+pub fn list_windows_vpn_connections() -> Vec<String> {
+    Vec::new()
+}
+
+#[cfg(windows)]
+pub fn play_wav_sound(path: &str) {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "winmm")]
+    extern "system" {
+        fn PlaySoundW(psz_sound: *const u16, hmod: *mut core::ffi::c_void, fdw_sound: u32) -> i32;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn MessageBeep(u_type: u32) -> i32;
+    }
+
+    const SND_ASYNC: u32 = 0x0001;
+    const SND_FILENAME: u32 = 0x00020000;
+    const SND_NODEFAULT: u32 = 0x0002;
+
+    if path.trim().is_empty() || !Path::new(path.trim()).exists() {
+        unsafe {
+            MessageBeep(0);
+        }
+        return;
+    }
+    let wide: Vec<u16> = OsStr::new(path.trim())
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        PlaySoundW(
+            wide.as_ptr(),
+            std::ptr::null_mut(),
+            SND_FILENAME | SND_ASYNC | SND_NODEFAULT,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub fn play_wav_sound(_path: &str) {}
+
+pub fn run_virus_scanner(settings: &AppSettings, downloaded_file: &Path) {
+    if !settings.downloads.virus_check_enabled {
+        return;
+    }
+    let exe = settings.downloads.virus_scanner_path.trim();
+    if exe.is_empty() {
+        return;
+    }
+    let file_str = downloaded_file.to_string_lossy().to_string();
+    let params = settings.downloads.virus_scanner_params.trim();
+    let mut cmd = std::process::Command::new(exe);
+    if params.is_empty() {
+        cmd.arg(&file_str);
+    } else if params.contains("%1") {
+        for tok in params.split_whitespace() {
+            cmd.arg(tok.replace("%1", &file_str));
+        }
+    } else {
+        for tok in params.split_whitespace() {
+            cmd.arg(tok);
+        }
+        cmd.arg(&file_str);
+    }
+    let _ = cmd.spawn();
+}

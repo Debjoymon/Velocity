@@ -1,5 +1,5 @@
 use crate::model::{format_eta, format_rate, format_size, DownloadStatus};
-use crate::storage::{open_file, open_folder};
+use crate::storage::{open_file, open_folder, play_wav_sound, run_virus_scanner};
 use crate::ui::download_info_win::{open_download_info_window, update_download_info_probe};
 use crate::ui::extra_wins::{open_add_url_window, open_complete_window, open_scheduler_window};
 use crate::ui::options_win::open_options_window;
@@ -979,6 +979,9 @@ fn dispatch_command(hwnd: HWND, cmd_id: usize) {
                     let mut opt = cell.borrow_mut();
                     let app = opt.as_mut().unwrap();
                     app.active_queues.insert(q.to_string());
+                    if app.settings.sounds.queue_started.enabled {
+                        play_wav_sound(&app.settings.sounds.queue_started.file_path);
+                    }
                     app.pump_queues();
                 });
             }
@@ -992,6 +995,9 @@ fn dispatch_command(hwnd: HWND, cmd_id: usize) {
                     let mut opt = cell.borrow_mut();
                     let app = opt.as_mut().unwrap();
                     app.active_queues.remove(q);
+                    if app.settings.sounds.queue_stopped.enabled {
+                        play_wav_sound(&app.settings.sounds.queue_stopped.file_path);
+                    }
                     let ids: Vec<Uuid> = app
                         .downloads
                         .iter()
@@ -1241,13 +1247,17 @@ unsafe extern "system" fn main_wnd_proc(
                 update_download_info_probe(&url, res);
             }
 
-            for (id, opts, _) in completed {
+            for (id, opts, path) in completed {
                 let show_comp = APP.with(|cell| {
                     let mut opt = cell.borrow_mut();
                     let app = opt.as_mut().unwrap();
                     if let Some(pw) = app.progress_wins.remove(&id) {
                         windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(pw.hwnd);
                     }
+                    if app.settings.sounds.download_complete.enabled {
+                        play_wav_sound(&app.settings.sounds.download_complete.file_path);
+                    }
+                    run_virus_scanner(&app.settings, &path);
                     opts.show_complete_dialog && app.settings.downloads.show_complete_dialog
                 });
                 if show_comp {

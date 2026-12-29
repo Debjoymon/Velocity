@@ -217,6 +217,7 @@ pub enum DuplicateAction {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GeneralSettings {
     pub launch_on_startup: bool,
     pub auto_clipboard_download: bool,
@@ -225,6 +226,10 @@ pub struct GeneralSettings {
     pub captured_browsers: Vec<(String, bool)>,
     pub prevent_keys: String,
     pub force_keys: String,
+    pub ctx_menu_download: bool,
+    pub ctx_menu_download_all: bool,
+    pub panel_enabled: bool,
+    pub panel_min_kb: u32,
 }
 
 impl Default for GeneralSettings {
@@ -245,6 +250,10 @@ impl Default for GeneralSettings {
             ],
             prevent_keys: "Alt".to_string(),
             force_keys: "Ins".to_string(),
+            ctx_menu_download: true,
+            ctx_menu_download_all: true,
+            panel_enabled: true,
+            panel_min_kb: 100,
         }
     }
 }
@@ -272,9 +281,15 @@ impl Default for ConnectionSettings {
     }
 }
 
+pub const DEFAULT_CAPTURE_EXTENSIONS: &str = "3GP 7Z AAC ACE AIF APK ARJ ASF AVI BIN BZ2 EXE GZ GZIP IMG ISO LZH M4A M4V MKV MOV MP3 MP4 MPA MPE MPEG MPG MSI MSU OGG OGV PDF PLJ PPS PPT PPTX QT R0* R1* RA RAR RM RMVB SEA SIT SITX TAR TIF TIFF WAV WMA WMV Z ZIP";
+pub const DEFAULT_EXCLUDED_SITES: &str = "*.update.microsoft.com download.windowsupdate.com *.download.windowsupdate.com siteseal.thawte.com ecom.cimetz.com *.voice2page.com";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct FileTypesSettings {
     pub capture_extensions: String,
+    pub excluded_sites: String,
+    pub excluded_addresses: Vec<String>,
     pub category_extensions: HashMap<String, Vec<String>>,
 }
 
@@ -318,19 +333,22 @@ impl Default for FileTypesSettings {
         );
 
         Self {
-            capture_extensions: "3GP 7Z AAC ACE AIF APK ARJ ASF AVI BIN BZ2 EXE GZ GZIP IMG ISO LZH M4A M4V MKV MOV MP3 MP4 MPA MPE MPEG MPG MSI MSU OGG OGV PDF PLJ PPS PPT PPTX QT R0* R1* RA RAR RM RMVB SEA SIT SITX TAR TIF TIFF WAV WMA WMV Z ZIP"
-                .to_string(),
+            capture_extensions: DEFAULT_CAPTURE_EXTENSIONS.to_string(),
+            excluded_sites: DEFAULT_EXCLUDED_SITES.to_string(),
+            excluded_addresses: Vec::new(),
             category_extensions,
         }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SaveToSettings {
     pub category_dirs: HashMap<String, PathBuf>,
     pub temp_dir: PathBuf,
     pub remember_category_paths: HashMap<String, bool>,
     pub recent_save_paths: Vec<String>,
+    pub set_server_file_date: bool,
 }
 
 impl Default for SaveToSettings {
@@ -359,48 +377,158 @@ impl Default for SaveToSettings {
             temp_dir,
             remember_category_paths,
             recent_save_paths: Vec::new(),
+            set_server_file_date: false,
         }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DownloadsBehaviorSettings {
     pub show_start_dialog: bool,
+    pub add_to_queue_only: bool,
     pub show_complete_dialog: bool,
+    pub start_while_info_shown: bool,
+    pub show_queue_on_later: bool,
+    pub show_queue_on_batch: bool,
+    pub ignore_mod_time_on_resume: bool,
     pub duplicate_action: DuplicateAction,
+    pub manual_user_agent: String,
+    pub progress_start_minimized: bool,
+    pub progress_show_details: bool,
+    pub virus_check_enabled: bool,
+    pub virus_scanner_path: String,
+    pub virus_scanner_params: String,
 }
 
 impl Default for DownloadsBehaviorSettings {
     fn default() -> Self {
         Self {
             show_start_dialog: true,
+            add_to_queue_only: false,
             show_complete_dialog: true,
-            duplicate_action: DuplicateAction::AutoRename,
+            start_while_info_shown: true,
+            show_queue_on_later: true,
+            show_queue_on_batch: true,
+            ignore_mod_time_on_resume: false,
+            duplicate_action: DuplicateAction::Ask,
+            manual_user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36".to_string(),
+            progress_start_minimized: false,
+            progress_show_details: true,
+            virus_check_enabled: false,
+            virus_scanner_path: String::new(),
+            virus_scanner_params: "%1".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ProxyMode {
+    #[default]
+    None,
+    System,
+    AutoScript,
+    Manual,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProxySettings {
+    pub mode: ProxyMode,
+    pub use_browser_proxy_on_error: bool,
+    pub pac_url: String,
+    pub host: String,
+    pub port: String,
+    pub username: String,
+    pub password: String,
+    pub use_http: bool,
+    pub use_https: bool,
+    pub use_ftp: bool,
+    pub use_socks: bool,
+    pub socks_host: String,
+    pub socks_port: String,
+    pub socks_v5: bool,
+    pub no_proxy_for: String,
+    pub ftp_pasv: bool,
+    // Legacy compatibility fields
+    pub enabled: bool,
+    pub proxy_url: String,
+}
+
+impl Default for ProxySettings {
+    fn default() -> Self {
+        Self {
+            mode: ProxyMode::None,
+            use_browser_proxy_on_error: true,
+            pac_url: String::new(),
+            host: String::new(),
+            port: String::new(),
+            username: String::new(),
+            password: String::new(),
+            use_http: true,
+            use_https: true,
+            use_ftp: false,
+            use_socks: false,
+            socks_host: String::new(),
+            socks_port: "1080".to_string(),
+            socks_v5: true,
+            no_proxy_for: "localhost 127.0.0.1".to_string(),
+            ftp_pasv: false,
+            enabled: false,
+            proxy_url: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DialUpSettings {
+    pub enabled: bool,
+    pub connection_name: String,
+    pub username: String,
+    pub password: String,
+    pub save_password: bool,
+    pub redial_attempts: u32,
+    pub redial_delay_secs: u32,
+}
+
+impl Default for DialUpSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            connection_name: String::new(),
+            username: String::new(),
+            password: String::new(),
+            save_password: false,
+            redial_attempts: 0,
+            redial_delay_secs: 30,
         }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct ProxySettings {
+#[serde(default)]
+pub struct SoundEventConfig {
     pub enabled: bool,
-    pub proxy_url: String,
-    pub username: String,
-    pub password: String,
+    pub file_path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SoundsSettings {
-    pub enabled: bool,
-    pub play_on_complete: bool,
-    pub play_on_error: bool,
+    pub download_complete: SoundEventConfig,
+    pub download_failed: SoundEventConfig,
+    pub queue_started: SoundEventConfig,
+    pub queue_stopped: SoundEventConfig,
 }
 
 impl Default for SoundsSettings {
     fn default() -> Self {
         Self {
-            enabled: false,
-            play_on_complete: true,
-            play_on_error: true,
+            download_complete: SoundEventConfig::default(),
+            download_failed: SoundEventConfig::default(),
+            queue_started: SoundEventConfig::default(),
+            queue_stopped: SoundEventConfig::default(),
         }
     }
 }
@@ -427,6 +555,7 @@ impl Default for SchedulerSettings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppSettings {
     pub general: GeneralSettings,
     pub connection: ConnectionSettings,
@@ -434,6 +563,7 @@ pub struct AppSettings {
     pub save_to: SaveToSettings,
     pub downloads: DownloadsBehaviorSettings,
     pub proxy: ProxySettings,
+    pub dial_up: DialUpSettings,
     pub site_logins: Vec<SiteLogin>,
     pub sounds: SoundsSettings,
     pub scheduler: SchedulerSettings,
@@ -450,6 +580,7 @@ impl Default for AppSettings {
             save_to: SaveToSettings::default(),
             downloads: DownloadsBehaviorSettings::default(),
             proxy: ProxySettings::default(),
+            dial_up: DialUpSettings::default(),
             site_logins: Vec::new(),
             sounds: SoundsSettings::default(),
             scheduler: SchedulerSettings::default(),
@@ -516,7 +647,50 @@ impl AppSettings {
         self.quota_history.push((now_ts, bytes));
     }
 
+    pub fn is_url_excluded(&self, url_str: &str) -> bool {
+        let lower_url = url_str.to_ascii_lowercase();
+        for pat in &self.file_types.excluded_addresses {
+            let p = pat.trim().to_ascii_lowercase();
+            if p.is_empty() {
+                continue;
+            }
+            if let Some(prefix) = p.strip_suffix('*') {
+                if lower_url.starts_with(prefix) || lower_url.contains(prefix) {
+                    return true;
+                }
+            } else if lower_url.contains(&p) {
+                return true;
+            }
+        }
+        if let Ok(parsed) = url::Url::parse(url_str) {
+            if let Some(host) = parsed.host_str() {
+                let h = host.to_ascii_lowercase();
+                for token in self.file_types.excluded_sites.split_whitespace() {
+                    let pat = token.trim().to_ascii_lowercase();
+                    if pat.is_empty() {
+                        continue;
+                    }
+                    if let Some(suffix) = pat.strip_prefix("*.") {
+                        if h == suffix || h.ends_with(&format!(".{suffix}")) {
+                            return true;
+                        }
+                    } else if let Some(prefix) = pat.strip_suffix('*') {
+                        if h.starts_with(prefix) {
+                            return true;
+                        }
+                    } else if h == pat {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     pub fn matches_capture_extension(&self, url_str: &str) -> bool {
+        if self.is_url_excluded(url_str) {
+            return false;
+        }
         let Ok(parsed) = url::Url::parse(url_str) else {
             return false;
         };

@@ -1,5 +1,5 @@
 use crate::model::{
-    AppSettings, DownloadItem, DownloadStatus, DuplicateAction, SegmentProgress,
+    AppSettings, DownloadItem, DownloadStatus, DuplicateAction, ProxyMode, SegmentProgress,
     make_unique_path,
 };
 use chrono::Local;
@@ -219,13 +219,68 @@ pub fn build_client(settings: &AppSettings) -> Result<Client, String> {
         .pool_max_idle_per_host(32)
         .tcp_nodelay(true);
 
-    if settings.proxy.enabled && !settings.proxy.proxy_url.trim().is_empty() {
-        let mut proxy = Proxy::all(settings.proxy.proxy_url.trim())
-            .map_err(|e| format!("Invalid proxy URL: {e}"))?;
-        if !settings.proxy.username.is_empty() {
-            proxy = proxy.basic_auth(&settings.proxy.username, &settings.proxy.password);
+    let p = &settings.proxy;
+    match p.mode {
+        ProxyMode::None => {
+            if p.enabled && !p.proxy_url.trim().is_empty() {
+                let mut proxy = Proxy::all(p.proxy_url.trim())
+                    .map_err(|e| format!("Invalid proxy URL: {e}"))?;
+                if !p.username.is_empty() {
+                    proxy = proxy.basic_auth(&p.username, &p.password);
+                }
+                builder = builder.proxy(proxy);
+            }
         }
-        builder = builder.proxy(proxy);
+        ProxyMode::System => {
+            let (sys_en, host, port, _pac) = crate::storage::read_windows_system_proxy();
+            if sys_en && !host.is_empty() {
+                let url_str = if port.is_empty() {
+                    format!("http://{host}")
+                } else {
+                    format!("http://{host}:{port}")
+                };
+                if let Ok(proxy) = Proxy::all(&url_str) {
+                    builder = builder.proxy(proxy);
+                }
+            }
+        }
+        ProxyMode::AutoScript => {
+            if !p.pac_url.trim().is_empty() && p.pac_url.starts_with("http") {
+                if let Ok(proxy) = Proxy::all(p.pac_url.trim()) {
+                    builder = builder.proxy(proxy);
+                }
+            }
+        }
+        ProxyMode::Manual => {
+            let mut chosen: Option<String> = None;
+            if p.use_socks && !p.socks_host.trim().is_empty() {
+                let scheme = if p.socks_v5 { "socks5" } else { "socks4" };
+                let port = if p.socks_port.trim().is_empty() { "1080" } else { p.socks_port.trim() };
+                chosen = Some(format!("{scheme}://{}:{port}", p.socks_host.trim()));
+            } else if !p.host.trim().is_empty() && (p.use_http || p.use_https) {
+                let h = p.host.trim();
+                let url_str = if h.contains("://") {
+                    h.to_string()
+                } else if p.port.trim().is_empty() {
+                    format!("http://{h}")
+                } else {
+                    format!("http://{h}:{}", p.port.trim())
+                };
+                chosen = Some(url_str);
+            }
+            if let Some(url_str) = chosen {
+                let mut proxy = Proxy::all(&url_str)
+                    .map_err(|e| format!("Invalid proxy URL: {e}"))?;
+                if !p.username.is_empty() {
+                    proxy = proxy.basic_auth(&p.username, &p.password);
+                }
+                if !p.no_proxy_for.trim().is_empty() {
+                    let list = p.no_proxy_for.split_whitespace().collect::<Vec<_>>().join(",");
+                    proxy = proxy.no_proxy(reqwest::NoProxy::from_string(&list));
+                }
+                builder = builder.proxy(proxy);
+            }
+        }
     }
 
     builder
@@ -239,10 +294,12 @@ fn build_headers(
     extra: &ExtraRequestHeaders,
 ) -> HeaderMap {
     let mut headers = HeaderMap::new();
+    let custom_ua = settings.downloads.manual_user_agent.trim();
     let ua = extra
         .user_agent
         .as_deref()
         .filter(|s| !s.is_empty())
+        .or_else(|| if !custom_ua.is_empty() { Some(custom_ua) } else { None })
         .unwrap_or(DEFAULT_USER_AGENT);
     if let Ok(v) = HeaderValue::from_str(ua) {
         headers.insert(USER_AGENT, v);
@@ -1395,5 +1452,17 @@ mod tests {
     fn test_content_range_parser() {
         assert_eq!(parse_content_range_total("bytes 0-0/1357200384"), Some(1357200384));
         assert_eq!(parse_content_range_total("bytes 0-0/*"), None);
+    }
+
+    #[test]
+    fn test_excluded_sites_and_addresses() {
+        let mut settings = AppSettings::default();
+        assert!(settings.is_url_excluded("http://download.windowsupdate.com/patch.exe"));
+        assert!(settings.is_url_excluded("https://fe2.update.microsoft.com/update.msu"));
+        assert!(!settings.is_url_excluded("https://example.com/archive.zip"));
+        assert!(settings.matches_capture_extension("https://example.com/archive.zip"));
+        assert!(!settings.matches_capture_extension("https://download.windowsupdate.com/a.zip"));
+        settings.file_types.excluded_addresses.push("https://cdn.blocked.org/".to_string());
+        assert!(settings.is_url_excluded("https://cdn.blocked.org/file.exe"));
     }
 }

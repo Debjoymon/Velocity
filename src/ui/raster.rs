@@ -777,6 +777,118 @@ pub fn render_globe_icon(size: usize) -> RgbaImage {
     c.finish()
 }
 
+pub fn render_opt_icon(idx: usize) -> RgbaImage {
+    let mut c = Canvas::new(32, 32);
+    match idx {
+        // 0: General (monitors + globe + green arrow)
+        0 => return render_options_header(),
+        // 1: File types (mini window + folder/gear badge)
+        1 => {
+            c.fill_rounded_rect(5.0, 5.0, 22.0, 20.0, 1.8, Col::rgb(248, 250, 252));
+            c.fill_rect(5.0, 5.0, 27.0, 10.0, Col::rgb(52, 114, 198));
+            c.stroke_rounded_rect(5.0, 5.0, 22.0, 20.0, 1.8, 1.1, Col::rgb(52, 74, 128));
+            c.fill_rounded_rect(2.0, 13.0, 14.0, 11.0, 1.2, Col::rgb(245, 206, 86));
+            c.stroke_rounded_rect(2.0, 13.0, 14.0, 11.0, 1.2, 1.0, Col::rgb(156, 116, 32));
+            c.fill_circle(16.0, 21.5, 6.2, Col::rgb(68, 162, 228));
+            c.stroke_circle(16.0, 21.5, 6.2, 1.0, Col::rgb(26, 82, 136));
+            c.stroke_capsule(13.0, 21.5, 19.0, 21.5, 1.6, Col::WHITE);
+            c.stroke_polyline(&[(16.8, 19.0), (19.4, 21.5), (16.8, 24.0)], false, 1.5, Col::WHITE);
+        }
+        // 2: Save to (open yellow folder with crisp white document sheets)
+        2 => {
+            c.fill_rounded_rect(3.0, 8.0, 20.0, 18.0, 1.5, Col::rgb(228, 184, 72));
+            c.stroke_rounded_rect(3.0, 8.0, 20.0, 18.0, 1.5, 1.0, Col::rgb(148, 110, 32));
+            // White sheets peeking out
+            c.fill_rounded_rect(7.0, 4.0, 15.0, 16.0, 1.0, Col::WHITE);
+            c.stroke_rounded_rect(7.0, 4.0, 15.0, 16.0, 1.0, 0.9, Col::rgb(110, 132, 168));
+            c.stroke_capsule(9.5, 8.0, 19.5, 8.0, 1.0, Col::rgb(110, 148, 200));
+            c.stroke_capsule(9.5, 11.5, 19.5, 11.5, 1.0, Col::rgb(110, 148, 200));
+            // Front angled yellow flap
+            c.fill_triangle((3.0, 14.0), (29.0, 14.0), (24.0, 27.0), Col::rgb(252, 224, 120));
+            c.fill_triangle((3.0, 14.0), (24.0, 27.0), (3.0, 27.0), Col::rgb(246, 208, 92));
+            c.stroke_polyline(&[(3.0, 14.0), (29.0, 14.0), (24.0, 27.0), (3.0, 27.0)], true, 1.05, Col::rgb(148, 110, 32));
+        }
+        // 3: Downloads (blue-green globe + yellow folder + orange swoop)
+        3 => {
+            c.fill_circle(12.5, 14.5, 9.6, Col::rgb(42, 144, 220));
+            c.fill_circle(14.5, 12.2, 4.6, Col::rgb(82, 196, 98));
+            c.stroke_circle(12.5, 14.5, 9.6, 1.0, Col::rgb(22, 76, 136));
+            c.fill_rounded_rect(13.0, 15.0, 15.5, 11.5, 1.2, Col::rgb(246, 208, 88));
+            c.stroke_rounded_rect(13.0, 15.0, 15.5, 11.5, 1.2, 1.0, Col::rgb(148, 110, 30));
+            c.stroke_arc(16.0, 19.0, 11.0, 125.0, 250.0, 2.2, Col::rgb(232, 112, 34));
+        }
+        // 4: Connection (twin monitors + globe)
+        4 => {
+            c.fill_circle(16.0, 14.5, 9.2, Col::rgb(38, 132, 214));
+            c.fill_circle(18.0, 12.2, 4.4, Col::rgb(78, 194, 96));
+            c.stroke_circle(16.0, 14.5, 9.2, 1.0, Col::rgb(20, 72, 132));
+            c.fill_rounded_rect(2.5, 14.0, 11.5, 9.0, 1.0, Col::rgb(230, 236, 244));
+            c.fill_rect(4.0, 15.5, 12.5, 21.5, Col::rgb(76, 150, 224));
+            c.stroke_rounded_rect(2.5, 14.0, 11.5, 9.0, 1.0, 1.0, Col::rgb(80, 92, 112));
+            c.fill_rounded_rect(14.5, 16.0, 14.5, 10.5, 1.2, Col::rgb(230, 236, 244));
+            c.fill_rect(16.2, 17.6, 27.2, 24.6, Col::rgb(76, 150, 224));
+            c.stroke_rounded_rect(14.5, 16.0, 14.5, 10.5, 1.2, 1.0, Col::rgb(80, 92, 112));
+        }
+        // 5: Proxy / Socks (monitor + purple-gray server tower)
+        5 => {
+            c.fill_rounded_rect(2.5, 9.0, 16.5, 13.5, 1.2, Col::rgb(232, 238, 246));
+            c.fill_rect(4.5, 11.0, 17.0, 20.0, Col::rgb(78, 152, 224));
+            c.stroke_rounded_rect(2.5, 9.0, 16.5, 13.5, 1.2, 1.1, Col::rgb(74, 86, 110));
+            c.fill_rect(7.5, 22.5, 14.0, 25.0, Col::rgb(138, 146, 160));
+            // Server tower right
+            c.fill_rounded_rect(19.5, 5.0, 10.0, 22.0, 1.2, Col::rgb(198, 194, 214));
+            c.stroke_rounded_rect(19.5, 5.0, 10.0, 22.0, 1.2, 1.0, Col::rgb(96, 88, 122));
+            for i in 0..4 {
+                let y = 8.5 + i as f32 * 4.5;
+                c.fill_rect(21.2, y, 27.8, y + 1.6, Col::rgb(112, 106, 140));
+            }
+            c.fill_circle(26.2, 23.8, 1.3, Col::rgb(52, 192, 72));
+        }
+        // 6: Sites Logins (green user + twin gold keys)
+        6 => {
+            c.fill_circle(11.0, 14.0, 4.6, Col::rgb(232, 188, 136));
+            c.stroke_circle(11.0, 14.0, 4.6, 0.9, Col::rgb(138, 96, 56));
+            c.fill_rounded_rect(4.5, 19.0, 13.0, 9.5, 4.0, Col::rgb(52, 164, 72));
+            c.stroke_rounded_rect(4.5, 19.0, 13.0, 9.5, 4.0, 0.9, Col::rgb(22, 92, 34));
+            // Gold key #1
+            c.stroke_circle(21.5, 9.5, 4.0, 1.8, Col::rgb(218, 166, 28));
+            c.stroke_capsule(21.5, 13.5, 21.5, 27.0, 2.0, Col::rgb(218, 166, 28));
+            c.stroke_capsule(21.5, 23.0, 25.5, 23.0, 1.8, Col::rgb(218, 166, 28));
+            c.stroke_capsule(21.5, 26.2, 24.8, 26.2, 1.8, Col::rgb(218, 166, 28));
+            // Gold key #2 offset
+            c.stroke_circle(26.2, 12.0, 3.2, 1.5, Col::rgb(238, 192, 54));
+            c.stroke_capsule(26.2, 15.2, 26.2, 25.0, 1.5, Col::rgb(238, 192, 54));
+        }
+        // 7: Dial Up / VPN (classic yellow telephone + blue monitor)
+        7 => {
+            c.fill_rounded_rect(12.5, 6.0, 16.5, 13.5, 1.2, Col::rgb(226, 234, 244));
+            c.fill_rect(14.5, 8.0, 27.0, 17.0, Col::rgb(70, 142, 224));
+            c.stroke_rounded_rect(12.5, 6.0, 16.5, 13.5, 1.2, 1.0, Col::rgb(68, 82, 108));
+            // Yellow telephone body
+            c.fill_rounded_rect(3.5, 16.5, 15.5, 10.5, 2.2, Col::rgb(246, 206, 62));
+            c.stroke_rounded_rect(3.5, 16.5, 15.5, 10.5, 2.2, 1.0, Col::rgb(148, 110, 24));
+            // Handset
+            c.stroke_arc(11.2, 18.0, 7.2, 200.0, 340.0, 3.2, Col::rgb(236, 186, 36));
+            c.fill_rect(7.2, 19.6, 15.0, 24.4, Col::WHITE);
+        }
+        // 8: Sounds (blue musical note + metallic speaker cone)
+        _ => {
+            // Metallic speaker
+            c.fill_rounded_rect(14.0, 12.0, 6.0, 9.0, 1.0, Col::rgb(138, 144, 154));
+            c.fill_triangle((18.0, 12.0), (26.5, 6.5), (26.5, 26.5), Col::rgb(184, 190, 202));
+            c.fill_triangle((18.0, 12.0), (26.5, 26.5), (18.0, 21.0), Col::rgb(146, 154, 166));
+            c.stroke_polyline(&[(18.0, 12.0), (26.5, 6.5), (26.5, 26.5), (18.0, 21.0)], true, 1.0, Col::rgb(66, 72, 82));
+            c.fill_circle(23.8, 16.5, 3.4, Col::rgb(78, 84, 96));
+            // Blue eighth note
+            let blue = Col::rgb(52, 88, 214);
+            c.stroke_capsule(8.0, 8.5, 8.0, 22.5, 2.2, blue);
+            c.stroke_capsule(8.0, 8.5, 13.8, 11.8, 2.6, blue);
+            c.fill_circle(6.2, 23.0, 3.4, blue);
+        }
+    }
+    c.finish()
+}
+
 pub fn render_options_header() -> RgbaImage {
     let mut c = Canvas::new(32, 32);
     c.fill_circle(16.5, 13.5, 9.2, Col::rgb(38, 132, 214));
@@ -873,6 +985,7 @@ pub mod win32 {
         pub toolbar_active: [HICON; 11],
         pub toolbar_disabled: [HICON; 11],
         pub file_48: [HICON; 6],
+        pub opt_icons: [HICON; 9],
         pub options_header: HICON,
         pub app_icon_small: HICON,
         pub app_icon_big: HICON,
@@ -885,7 +998,8 @@ pub mod win32 {
             let toolbar_active = ALL_TOOLBAR_ICONS.map(|ic| rgba_to_hicon(&render_toolbar_icon(ic, true)));
             let toolbar_disabled = ALL_TOOLBAR_ICONS.map(|ic| rgba_to_hicon(&render_toolbar_icon(ic, false)));
             let file_48 = ALL_FILE_KINDS.map(|k| rgba_to_hicon(&render_file_icon(k, 48)));
-            let options_header = rgba_to_hicon(&render_options_header());
+            let opt_icons = [0, 1, 2, 3, 4, 5, 6, 7, 8].map(|i| rgba_to_hicon(&render_opt_icon(i)));
+            let options_header = opt_icons[0];
             let app_icon_small = rgba_to_hicon(&render_globe_icon(16));
             let app_icon_big = rgba_to_hicon(&render_globe_icon(32));
 
@@ -919,6 +1033,7 @@ pub mod win32 {
                 toolbar_active,
                 toolbar_disabled,
                 file_48,
+                opt_icons,
                 options_header,
                 app_icon_small,
                 app_icon_big,
