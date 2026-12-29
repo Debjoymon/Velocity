@@ -15,6 +15,7 @@ use crate::ui::dialogs::{
 use crate::ui::download_info::{
     render_download_info_viewport, DownloadInfoAction, DownloadInfoDialog,
 };
+use crate::ui::icon_atlas::IconAtlas;
 use crate::ui::main_window::{render_main_window, MainWindowAction, MainWindowState};
 use crate::ui::options_window::{
     render_options_viewport, OptionsAction, OptionsWindowState,
@@ -36,6 +37,7 @@ use uuid::Uuid;
 pub struct VelocityApp {
     runtime: tokio::runtime::Handle,
     manager: DownloadManager,
+    icons: IconAtlas,
     settings: AppSettings,
     settings_shared: Arc<Mutex<AppSettings>>,
     bridge_enabled: Arc<AtomicBool>,
@@ -63,6 +65,7 @@ pub struct VelocityApp {
 impl VelocityApp {
     pub fn new(cc: &eframe::CreationContext<'_>, runtime: tokio::runtime::Handle) -> Self {
         configure_theme(&cc.egui_ctx);
+        let icons = IconAtlas::new(&cc.egui_ctx);
 
         let settings = load_settings();
         let downloads = load_downloads();
@@ -85,6 +88,7 @@ impl VelocityApp {
         Self {
             runtime,
             manager,
+            icons,
             settings,
             settings_shared,
             bridge_enabled,
@@ -108,12 +112,14 @@ impl VelocityApp {
     }
 
     fn sync_settings(&mut self) {
-        self.bridge_enabled.store(self.settings.general.browser_integration_enabled, Ordering::Relaxed);
+        self.bridge_enabled
+            .store(self.settings.general.browser_integration_enabled, Ordering::Relaxed);
         *self.settings_shared.lock().unwrap() = self.settings.clone();
         set_launch_on_startup(self.settings.general.launch_on_startup);
         save_settings(&self.settings);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_download_info(
         &mut self,
         url: String,
@@ -242,7 +248,6 @@ impl VelocityApp {
     }
 
     fn poll_background_events(&mut self, ctx: &egui::Context) {
-        // 1. Browser / clipboard captures
         while let Ok(req) = self.capture_rx.try_recv() {
             if self.settings.downloads.show_start_dialog {
                 self.open_download_info(
@@ -270,7 +275,6 @@ impl VelocityApp {
             ctx.request_repaint();
         }
 
-        // 2. URL probe results
         while let Ok((url, res)) = self.probe_rx.try_recv() {
             if let Some(dlg) = self.download_info_dlg.as_mut() {
                 if dlg.url == url {
@@ -280,7 +284,6 @@ impl VelocityApp {
             }
         }
 
-        // 3. Engine live snapshots
         let snapshots = self.manager.poll_snapshots();
         let mut completed_actions: Vec<(Uuid, CompletionOptions, PathBuf)> = Vec::new();
         let now_ts = Local::now().timestamp();
@@ -316,7 +319,6 @@ impl VelocityApp {
             }
         }
 
-        // Trigger completion actions
         for (id, opts, path) in completed_actions {
             self.open_progress_windows.remove(&id);
             if opts.open_file {
@@ -340,7 +342,6 @@ impl VelocityApp {
             }
         }
 
-        // 4. Queue concurrency & scheduler check
         if self.last_sched_check.elapsed() >= Duration::from_secs(1) {
             self.last_sched_check = Instant::now();
             let now_hm = Local::now().format("%H:%M").to_string();
@@ -353,7 +354,6 @@ impl VelocityApp {
             self.pump_queues();
         }
 
-        // 5. Periodic persistence
         if self.dirty || self.last_save.elapsed() >= Duration::from_secs(5) {
             save_downloads(&self.downloads);
             save_settings(&self.settings);
@@ -542,7 +542,6 @@ impl VelocityApp {
                         let _ = std::fs::write(path, txt);
                     }
                 }
-                MainWindowAction::OpenDownloadInfoFromCapture => {}
             }
         }
     }
@@ -552,12 +551,16 @@ impl eframe::App for VelocityApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_background_events(ctx);
 
-        // Main window (Screenshot #1)
         let mut main_actions = Vec::new();
-        render_main_window(ctx, &mut self.main_state, &self.downloads, &mut main_actions);
+        render_main_window(
+            ctx,
+            &mut self.main_state,
+            &self.downloads,
+            &self.icons,
+            &mut main_actions,
+        );
         self.handle_main_actions(ctx, main_actions);
 
-        // Secondary native viewport: Add URL
         if let Some(mut dlg) = self.add_url_dlg.take() {
             match render_add_url_viewport(ctx, &mut dlg) {
                 AddUrlAction::None => self.add_url_dlg = Some(dlg),
@@ -572,9 +575,8 @@ impl eframe::App for VelocityApp {
             }
         }
 
-        // Secondary native viewport: Download File Info (Screenshot #4)
         if let Some(mut dlg) = self.download_info_dlg.take() {
-            match render_download_info_viewport(ctx, &mut dlg, &self.settings) {
+            match render_download_info_viewport(ctx, &mut dlg, &self.settings, &self.icons) {
                 DownloadInfoAction::None => self.download_info_dlg = Some(dlg),
                 DownloadInfoAction::Cancel => {}
                 DownloadInfoAction::StartNow => {
@@ -598,9 +600,8 @@ impl eframe::App for VelocityApp {
             }
         }
 
-        // Secondary native viewport: Options / Velocity Configuration (Screenshots #2 & #3)
         if let Some(mut opt_state) = self.options_state.take() {
-            match render_options_viewport(ctx, &mut opt_state) {
+            match render_options_viewport(ctx, &mut opt_state, &self.icons) {
                 OptionsAction::None => self.options_state = Some(opt_state),
                 OptionsAction::Close => {}
                 OptionsAction::RestartBridge => {
@@ -614,7 +615,6 @@ impl eframe::App for VelocityApp {
             }
         }
 
-        // Secondary native viewport: Scheduler
         if let Some(mut sched_draft) = self.scheduler_open.take() {
             match render_scheduler_viewport(ctx, &mut sched_draft) {
                 SchedulerAction::None => self.scheduler_open = Some(sched_draft),
@@ -635,7 +635,6 @@ impl eframe::App for VelocityApp {
             }
         }
 
-        // Secondary native viewports: Download Progress Windows (Screenshot #5)
         let prog_ids: Vec<Uuid> = self.open_progress_windows.keys().copied().collect();
         let mut prog_actions = Vec::new();
         for id in prog_ids {
@@ -694,11 +693,10 @@ impl eframe::App for VelocityApp {
             }
         }
 
-        // Secondary native viewports: Download Complete dialogs
         let comp_ids = self.open_complete_dialogs.clone();
         for id in comp_ids {
             if let Some(item) = self.downloads.iter().find(|d| d.id == id).cloned() {
-                match render_complete_viewport(ctx, &item) {
+                match render_complete_viewport(ctx, &item, &self.icons) {
                     CompleteAction::None => {}
                     CompleteAction::OpenFile(id) => {
                         open_file(&item.save_path);
@@ -717,14 +715,12 @@ impl eframe::App for VelocityApp {
             }
         }
 
-        // In-window info modal (About / Tell a Friend)
         if let Some((title, body)) = self.info_modal.clone() {
-            if render_info_modal(ctx, &title, &body) {
+            if render_info_modal(ctx, &title, &body, &self.icons) {
                 self.info_modal = None;
             }
         }
 
-        // Keep UI smooth when downloads or URL probes are active
         let any_active = self.downloads.iter().any(|d| d.status.is_active())
             || self
                 .download_info_dlg

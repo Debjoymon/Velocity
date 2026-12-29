@@ -1,6 +1,7 @@
 use crate::model::{format_size, DownloadItem, SchedulerSettings};
-use crate::ui::icons::{draw_file_icon, draw_globe_arrow_icon, file_icon_kind_for, generate_app_icon_rgba};
-use crate::ui::theme::{win_button, win_group_box, WHITE, WIN_BG};
+use crate::ui::icon_atlas::{draw_tex_centered, IconAtlas};
+use crate::ui::icons::{file_icon_kind_for, generate_app_icon_rgba};
+use crate::ui::theme::{draw_crisp_rect_stroke, win_button, win_group_box, WHITE, WIN_BG};
 use eframe::egui::{self, Color32, Stroke, Vec2, ViewportBuilder, ViewportId};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -23,10 +24,7 @@ pub enum AddUrlAction {
     Cancel,
 }
 
-pub fn render_add_url_viewport(
-    ctx: &egui::Context,
-    dlg: &mut AddUrlDialog,
-) -> AddUrlAction {
+pub fn render_add_url_viewport(ctx: &egui::Context, dlg: &mut AddUrlDialog) -> AddUrlAction {
     let mut action = AddUrlAction::None;
     let vp_id = ViewportId::from_hash_of("velocity_add_url");
     let icon = Arc::new(generate_app_icon_rgba());
@@ -55,14 +53,26 @@ pub fn render_add_url_viewport(
                                 .desired_width(300.0)
                                 .hint_text("https://..."),
                         );
-                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !dlg.url.trim().is_empty() {
+                        if resp.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            && !dlg.url.trim().is_empty()
+                        {
                             action = AddUrlAction::Submit {
                                 url: dlg.url.trim().to_string(),
                                 auth_user: dlg.use_auth.then(|| dlg.login.clone()),
                                 auth_pass: dlg.use_auth.then(|| dlg.password.clone()),
                             };
                         }
-                        if win_button(ui, "OK", 76.0, 24.0, true, dlg.url.trim().starts_with("http")).clicked() {
+                        if win_button(
+                            ui,
+                            "OK",
+                            76.0,
+                            24.0,
+                            true,
+                            dlg.url.trim().starts_with("http"),
+                        )
+                        .clicked()
+                        {
                             action = AddUrlAction::Submit {
                                 url: dlg.url.trim().to_string(),
                                 auth_user: dlg.use_auth.then(|| dlg.login.clone()),
@@ -85,7 +95,11 @@ pub fn render_add_url_viewport(
                             ui.label("Login:");
                             ui.add(egui::TextEdit::singleline(&mut dlg.login).desired_width(140.0));
                             ui.label("Password:");
-                            ui.add(egui::TextEdit::singleline(&mut dlg.password).password(true).desired_width(140.0));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut dlg.password)
+                                    .password(true)
+                                    .desired_width(140.0),
+                            );
                         });
                     }
                 });
@@ -101,7 +115,11 @@ pub enum CompleteAction {
     Close(Uuid),
 }
 
-pub fn render_complete_viewport(ctx: &egui::Context, item: &DownloadItem) -> CompleteAction {
+pub fn render_complete_viewport(
+    ctx: &egui::Context,
+    item: &DownloadItem,
+    icons: &IconAtlas,
+) -> CompleteAction {
     let mut action = CompleteAction::None;
     let vp_id = ViewportId::from_hash_of(("velocity_complete", item.id));
     let icon = Arc::new(generate_app_icon_rgba());
@@ -124,16 +142,24 @@ pub fn render_complete_viewport(ctx: &egui::Context, item: &DownloadItem) -> Com
                 .frame(egui::Frame::none().fill(WIN_BG).inner_margin(egui::Margin::same(14.0)))
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        let (irect, _) = ui.allocate_exact_size(Vec2::splat(42.0), egui::Sense::hover());
-                        draw_file_icon(ui.painter(), irect, file_icon_kind_for(&item.file_name));
+                        let (irect, _) =
+                            ui.allocate_exact_size(Vec2::splat(48.0), egui::Sense::hover());
+                        draw_tex_centered(
+                            ui.painter(),
+                            irect.center(),
+                            icons.file_48(file_icon_kind_for(&item.file_name)),
+                        );
                         ui.add_space(8.0);
                         ui.vertical(|ui| {
                             ui.label(egui::RichText::new("Download complete!").strong());
                             ui.label(format!("Downloaded {}", format_size(item.downloaded)));
-                            ui.label(egui::RichText::new(item.save_path.to_string_lossy().to_string()).size(11.2));
+                            ui.label(
+                                egui::RichText::new(item.save_path.to_string_lossy().to_string())
+                                    .size(11.0),
+                            );
                         });
                     });
-                    ui.add_space(18.0);
+                    ui.add_space(16.0);
                     ui.horizontal(|ui| {
                         if win_button(ui, "Open", 98.0, 26.0, true, true).clicked() {
                             action = CompleteAction::OpenFile(item.id);
@@ -203,11 +229,17 @@ pub fn render_scheduler_viewport(
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             ui.checkbox(&mut draft.start_enabled, "Start queue at (HH:MM):");
-                            ui.add_enabled(draft.start_enabled, egui::TextEdit::singleline(&mut draft.start_time).desired_width(60.0));
+                            ui.add_enabled(
+                                draft.start_enabled,
+                                egui::TextEdit::singleline(&mut draft.start_time).desired_width(60.0),
+                            );
                         });
                         ui.horizontal(|ui| {
                             ui.checkbox(&mut draft.stop_enabled, "Stop queue at (HH:MM):");
-                            ui.add_enabled(draft.stop_enabled, egui::TextEdit::singleline(&mut draft.stop_time).desired_width(60.0));
+                            ui.add_enabled(
+                                draft.stop_enabled,
+                                egui::TextEdit::singleline(&mut draft.stop_time).desired_width(60.0),
+                            );
                         });
                     });
 
@@ -236,32 +268,48 @@ pub fn render_scheduler_viewport(
     action
 }
 
-pub fn render_info_modal(ctx: &egui::Context, title: &str, body: &str) -> bool {
+pub fn render_info_modal(
+    ctx: &egui::Context,
+    title: &str,
+    body: &str,
+    icons: &IconAtlas,
+) -> bool {
     let mut close = false;
     egui::Window::new(title)
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-        .frame(egui::Frame::window(&ctx.style()).fill(WIN_BG).stroke(Stroke::new(1.0, Color32::from_rgb(160, 160, 160))))
+        .frame(
+            egui::Frame::window(&ctx.style())
+                .fill(WIN_BG)
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(160, 160, 160))),
+        )
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
-                let (irect, _) = ui.allocate_exact_size(Vec2::splat(40.0), egui::Sense::hover());
-                draw_globe_arrow_icon(ui.painter(), irect.center(), 38.0);
+                let (irect, _) = ui.allocate_exact_size(Vec2::splat(32.0), egui::Sense::hover());
+                draw_tex_centered(ui.painter(), irect.center(), &icons.options_header);
                 ui.add_space(8.0);
                 ui.vertical(|ui| {
-                    ui.label(egui::RichText::new("Velocity 1.0").size(15.0).strong());
-                    ui.label(egui::RichText::new("High-Speed Multi-Connection Download Manager").size(11.8));
+                    ui.label(egui::RichText::new("Velocity 1.0").size(14.0).strong());
+                    ui.label(
+                        egui::RichText::new("High-Speed Multi-Connection Download Manager")
+                            .size(12.0),
+                    );
                 });
             });
             ui.add_space(10.0);
-            egui::Frame::none()
+            let card = egui::Frame::none()
                 .fill(WHITE)
-                .stroke(Stroke::new(1.0, Color32::from_rgb(200, 200, 200)))
                 .inner_margin(egui::Margin::same(10.0))
                 .show(ui, |ui| {
                     ui.set_min_width(300.0);
                     ui.label(body);
                 });
+            draw_crisp_rect_stroke(
+                ui.painter(),
+                card.response.rect,
+                Color32::from_rgb(200, 200, 200),
+            );
             ui.add_space(10.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                 if win_button(ui, "OK", 76.0, 24.0, true, true).clicked() {

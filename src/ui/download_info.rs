@@ -1,7 +1,8 @@
 use crate::model::{detect_category, format_size, AppSettings};
-use crate::ui::icons::{draw_file_icon, file_icon_kind_for, generate_app_icon_rgba};
-use crate::ui::theme::{win_button, win_check_group_box, WHITE, WIN_BG};
-use eframe::egui::{self, Color32, Stroke, Vec2, ViewportBuilder, ViewportId};
+use crate::ui::icon_atlas::{draw_tex_centered, IconAtlas};
+use crate::ui::icons::{file_icon_kind_for, generate_app_icon_rgba};
+use crate::ui::theme::{draw_crisp_rect_stroke, win_button, win_check_group_box, WHITE, WIN_BG};
+use eframe::egui::{self, Color32, Vec2, ViewportBuilder, ViewportId};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -31,6 +32,7 @@ pub struct DownloadInfoDialog {
 }
 
 impl DownloadInfoDialog {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         url: String,
         suggested_name: Option<String>,
@@ -78,7 +80,11 @@ impl DownloadInfoDialog {
         }
     }
 
-    pub fn apply_probe_result(&mut self, res: Result<crate::engine::ProbeResult, String>, settings: &AppSettings) {
+    pub fn apply_probe_result(
+        &mut self,
+        res: Result<crate::engine::ProbeResult, String>,
+        settings: &AppSettings,
+    ) {
         self.probing = false;
         match res {
             Ok(probe) => {
@@ -115,6 +121,7 @@ pub fn render_download_info_viewport(
     ctx: &egui::Context,
     dlg: &mut DownloadInfoDialog,
     settings: &AppSettings,
+    icons: &IconAtlas,
 ) -> DownloadInfoAction {
     let mut action = DownloadInfoAction::None;
     let vp_id = ViewportId::from_hash_of("velocity_download_file_info");
@@ -136,18 +143,20 @@ pub fn render_download_info_viewport(
             }
 
             egui::CentralPanel::default()
-                .frame(egui::Frame::none().fill(WIN_BG).inner_margin(egui::Margin::symmetric(14.0, 12.0)))
+                .frame(
+                    egui::Frame::none()
+                        .fill(WIN_BG)
+                        .inner_margin(egui::Margin::symmetric(14.0, 12.0)),
+                )
                 .show(ctx, |ui| {
                     let categories = settings.all_categories();
 
                     ui.horizontal(|ui| {
-                        // Left form column
                         ui.vertical(|ui| {
                             let form_w = 420.0;
                             ui.set_width(form_w);
                             let label_w = 72.0;
 
-                            // URL
                             ui.horizontal(|ui| {
                                 ui.allocate_ui_with_layout(
                                     Vec2::new(label_w, 22.0),
@@ -163,7 +172,6 @@ pub fn render_download_info_viewport(
 
                             ui.add_space(4.0);
 
-                            // Category + [+]
                             ui.horizontal(|ui| {
                                 ui.allocate_ui_with_layout(
                                     Vec2::new(label_w, 22.0),
@@ -197,8 +205,21 @@ pub fn render_download_info_viewport(
                                     dlg.show_add_cat = !dlg.show_add_cat;
                                 }
                                 if dlg.show_add_cat {
-                                    ui.add(egui::TextEdit::singleline(&mut dlg.new_cat_name).desired_width(82.0).hint_text("Name"));
-                                    if win_button(ui, "Add", 38.0, 22.0, false, !dlg.new_cat_name.trim().is_empty()).clicked() {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut dlg.new_cat_name)
+                                            .desired_width(82.0)
+                                            .hint_text("Name"),
+                                    );
+                                    if win_button(
+                                        ui,
+                                        "Add",
+                                        38.0,
+                                        22.0,
+                                        false,
+                                        !dlg.new_cat_name.trim().is_empty(),
+                                    )
+                                    .clicked()
+                                    {
                                         let name = dlg.new_cat_name.trim().to_string();
                                         dlg.category = name.clone();
                                         dlg.new_cat_name.clear();
@@ -210,7 +231,6 @@ pub fn render_download_info_viewport(
 
                             ui.add_space(4.0);
 
-                            // Save As + [...]
                             ui.horizontal(|ui| {
                                 ui.allocate_ui_with_layout(
                                     Vec2::new(label_w, 22.0),
@@ -242,24 +262,28 @@ pub fn render_download_info_viewport(
 
                             ui.add_space(4.0);
 
-                            // Remember this path group box (Screenshot #4)
-                            let cb_title = format!("Remember this path for \"{}\" category", dlg.category);
+                            let cb_title =
+                                format!("Remember this path for \"{}\" category", dlg.category);
                             ui.horizontal(|ui| {
                                 ui.add_space(label_w + 4.0);
                                 ui.allocate_ui(Vec2::new(form_w - label_w - 8.0, 56.0), |ui| {
-                                    win_check_group_box(ui, &mut dlg.remember_path, &cb_title, |ui, enabled| {
-                                        ui.add_enabled(
-                                            enabled,
-                                            egui::TextEdit::singleline(&mut dlg.category_dir)
-                                                .desired_width(ui.available_width() - 4.0),
-                                        );
-                                    });
+                                    win_check_group_box(
+                                        ui,
+                                        &mut dlg.remember_path,
+                                        &cb_title,
+                                        |ui, enabled| {
+                                            ui.add_enabled(
+                                                enabled,
+                                                egui::TextEdit::singleline(&mut dlg.category_dir)
+                                                    .desired_width(ui.available_width() - 4.0),
+                                            );
+                                        },
+                                    );
                                 });
                             });
 
                             ui.add_space(6.0);
 
-                            // Description
                             ui.horizontal(|ui| {
                                 ui.allocate_ui_with_layout(
                                     Vec2::new(label_w, 22.0),
@@ -273,19 +297,21 @@ pub fn render_download_info_viewport(
                             });
                         });
 
-                        // Right preview column (Screenshot #4: big archive icon + size + Preview button)
                         ui.add_space(12.0);
                         ui.vertical_centered(|ui| {
                             ui.add_space(20.0);
-                            let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(52.0), egui::Sense::hover());
-                            draw_file_icon(ui.painter(), icon_rect, file_icon_kind_for(&dlg.file_name));
+                            let (icon_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(48.0), egui::Sense::hover());
+                            draw_tex_centered(
+                                ui.painter(),
+                                icon_rect.center(),
+                                icons.file_48(file_icon_kind_for(&dlg.file_name)),
+                            );
                             ui.add_space(6.0);
                             let size_label = if dlg.probing {
                                 "Fetching...".to_string()
                             } else if let Some(sz) = dlg.content_length {
                                 format_size(sz)
-                            } else if dlg.probe_error.is_some() {
-                                "Unknown".to_string()
                             } else {
                                 "Unknown".to_string()
                             };
@@ -299,31 +325,44 @@ pub fn render_download_info_viewport(
 
                     if let Some(err) = &dlg.probe_error {
                         ui.add_space(2.0);
-                        ui.label(egui::RichText::new(format!("Note: {err}")).size(11.0).color(Color32::from_rgb(175, 45, 45)));
+                        ui.label(
+                            egui::RichText::new(format!("Note: {err}"))
+                                .size(11.0)
+                                .color(Color32::from_rgb(175, 45, 45)),
+                        );
                     }
 
                     if dlg.show_preview {
                         ui.add_space(6.0);
-                        egui::Frame::none()
+                        let outer = egui::Frame::none()
                             .fill(WHITE)
-                            .stroke(Stroke::new(1.0, Color32::from_rgb(190, 190, 190)))
                             .inner_margin(egui::Margin::same(6.0))
                             .show(ui, |ui| {
                                 ui.label(format!(
                                     "Resume capability: {}",
-                                    if dlg.resume_capable { "Yes" } else { "Unknown / No" }
+                                    if dlg.resume_capable {
+                                        "Yes"
+                                    } else {
+                                        "Unknown / No"
+                                    }
                                 ));
                                 egui::ScrollArea::vertical().max_height(88.0).show(ui, |ui| {
                                     for (k, v) in &dlg.headers_preview {
-                                        ui.label(egui::RichText::new(format!("{k}: {v}")).size(11.0));
+                                        ui.label(
+                                            egui::RichText::new(format!("{k}: {v}")).size(11.0),
+                                        );
                                     }
                                 });
                             });
+                        draw_crisp_rect_stroke(
+                            ui.painter(),
+                            outer.response.rect,
+                            Color32::from_rgb(190, 190, 190),
+                        );
                     }
 
                     ui.add_space(10.0);
 
-                    // Bottom button row: [ Download Later ]  [ Start Download ]  [ Cancel ]
                     ui.horizontal(|ui| {
                         ui.add_space(76.0);
                         if win_button(ui, "Download Later", 118.0, 26.0, false, true).clicked() {

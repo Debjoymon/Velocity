@@ -3,12 +3,12 @@ use crate::model::{
 };
 use crate::ui::icons::generate_app_icon_rgba;
 use crate::ui::theme::{
-    idm_segment_bar, win_button, win_green_progress_bar, win_tab_button, IDM_TABLE_SHADE,
-    STATUS_BLUE, TEXT_NORMAL, WHITE, WIN_BG,
+    draw_crisp_hline, draw_crisp_rect_stroke, draw_crisp_text, draw_crisp_vline, idm_segment_bar,
+    win_button, win_green_progress_bar, win_tab_button, IDM_TABLE_SHADE, STATUS_BLUE,
+    TEXT_NORMAL, WHITE, WIN_BG,
 };
 use eframe::egui::{
-    self, Align2, Color32, FontId, Pos2, Rect, Rounding, ScrollArea, Stroke, Vec2, ViewportBuilder,
-    ViewportId,
+    self, Align2, Color32, FontId, Pos2, Rounding, ScrollArea, Vec2, ViewportBuilder, ViewportId,
 };
 use std::sync::Arc;
 use uuid::Uuid;
@@ -90,34 +90,59 @@ pub fn render_progress_viewport(
             }
 
             egui::CentralPanel::default()
-                .frame(egui::Frame::none().fill(WIN_BG).inner_margin(egui::Margin::symmetric(10.0, 8.0)))
+                .frame(
+                    egui::Frame::none()
+                        .fill(WIN_BG)
+                        .inner_margin(egui::Margin::symmetric(10.0, 8.0)),
+                )
                 .show(ctx, |ui| {
-                    // 3 Tabs: Download status | Speed Limiter | Options on completion (Screenshot #5)
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 1.0;
-                        if win_tab_button(ui, "Download status", wstate.tab == ProgressTab::Status, 108.0, 22.0).clicked() {
+                        if win_tab_button(
+                            ui,
+                            "Download status",
+                            wstate.tab == ProgressTab::Status,
+                            108.0,
+                            22.0,
+                        )
+                        .clicked()
+                        {
                             wstate.tab = ProgressTab::Status;
                         }
-                        if win_tab_button(ui, "Speed Limiter", wstate.tab == ProgressTab::SpeedLimiter, 86.0, 22.0).clicked() {
+                        if win_tab_button(
+                            ui,
+                            "Speed Limiter",
+                            wstate.tab == ProgressTab::SpeedLimiter,
+                            86.0,
+                            22.0,
+                        )
+                        .clicked()
+                        {
                             wstate.tab = ProgressTab::SpeedLimiter;
                         }
-                        if win_tab_button(ui, "Options on completion", wstate.tab == ProgressTab::Completion, 134.0, 22.0).clicked() {
+                        if win_tab_button(
+                            ui,
+                            "Options on completion",
+                            wstate.tab == ProgressTab::Completion,
+                            134.0,
+                            22.0,
+                        )
+                        .clicked()
+                        {
                             wstate.tab = ProgressTab::Completion;
                         }
                     });
 
                     match wstate.tab {
                         ProgressTab::Status => {
-                            // Main white recessed status card (Screenshot #5)
-                            egui::Frame::none()
+                            let card = egui::Frame::none()
                                 .fill(WHITE)
-                                .stroke(Stroke::new(1.0, Color32::from_rgb(206, 206, 206)))
                                 .inner_margin(egui::Margin::symmetric(14.0, 10.0))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     ui.label(
                                         egui::RichText::new(&item.url)
-                                            .size(12.2)
+                                            .size(12.0)
                                             .color(TEXT_NORMAL),
                                     );
                                     ui.add_space(3.0);
@@ -147,8 +172,13 @@ pub fn render_progress_viewport(
 
                                     let dl_txt = match item.total_size {
                                         Some(total) if total > 0 => {
-                                            let pct = (item.downloaded as f64 / total as f64 * 100.0).min(100.0);
-                                            format!("{} ( {:.2} % )", format_size_3dec(item.downloaded), pct)
+                                            let pct = (item.downloaded as f64 / total as f64 * 100.0)
+                                                .min(100.0);
+                                            format!(
+                                                "{} ( {:.2} % )",
+                                                format_size_3dec(item.downloaded),
+                                                pct
+                                            )
                                         }
                                         _ => format_size_3dec(item.downloaded),
                                     };
@@ -173,20 +203,21 @@ pub fn render_progress_viewport(
                                         ui.allocate_ui_with_layout(
                                             Vec2::new(190.0, 17.0),
                                             egui::Layout::left_to_right(egui::Align::Center),
-                                            |ui| ui.label(egui::RichText::new("Resume capability").size(12.2)),
+                                            |ui| ui.label(egui::RichText::new("Resume capability").size(12.0)),
                                         );
-                                        ui.label(egui::RichText::new(resume_txt).size(12.2));
+                                        ui.label(egui::RichText::new(resume_txt).size(12.0));
                                     });
                                 });
+                            draw_crisp_rect_stroke(
+                                ui.painter(),
+                                card.response.rect,
+                                Color32::from_rgb(204, 204, 204),
+                            );
 
                             ui.add_space(10.0);
-
-                            // Deep green main progress bar (Screenshot #5)
                             win_green_progress_bar(ui, item.percent(), 18.0);
-
                             ui.add_space(10.0);
 
-                            // Button row: [ << Hide details ]   [ Pause ]  [ Cancel ]
                             ui.horizontal(|ui| {
                                 let det_label = if wstate.show_details {
                                     "<< Hide details"
@@ -219,89 +250,104 @@ pub fn render_progress_viewport(
                                 ui.add_space(8.0);
                                 ui.vertical_centered(|ui| {
                                     ui.label(
-                                        egui::RichText::new("Start positions and download progress by connections")
-                                            .size(12.2),
+                                        egui::RichText::new(
+                                            "Start positions and download progress by connections",
+                                        )
+                                        .size(12.0),
                                     );
                                 });
                                 ui.add_space(3.0);
-
-                                // Glossy blue + red segment bar (Screenshot #5)
                                 idm_segment_bar(ui, item.total_size, &item.segments);
-
                                 ui.add_space(6.0);
 
-                                // Connection table: N. | Downloaded | Info (Screenshot #5)
-                                egui::Frame::none()
-                                    .fill(IDM_TABLE_SHADE)
-                                    .stroke(Stroke::new(1.0, Color32::from_rgb(142, 142, 142)))
-                                    .show(ui, |ui| {
-                                        let tw = ui.available_width();
-                                        let col_n = 36.0;
-                                        let col_dl = 98.0;
-                                        let col_info = (tw - col_n - col_dl).max(120.0);
+                                let tbl = egui::Frame::none().fill(IDM_TABLE_SHADE).show(ui, |ui| {
+                                    let tw = ui.available_width().floor();
+                                    let col_n = 36.0;
+                                    let col_dl = 98.0;
+                                    let col_info = (tw - col_n - col_dl).max(120.0);
 
-                                        // White classic header
-                                        let (hrect, _) = ui.allocate_exact_size(Vec2::new(tw, 21.0), egui::Sense::hover());
-                                        ui.painter().rect_filled(hrect, Rounding::ZERO, Color32::from_rgb(245, 245, 245));
-                                        ui.painter().line_segment([hrect.left_bottom(), hrect.right_bottom()], Stroke::new(1.0, Color32::from_rgb(180, 180, 180)));
+                                    let (hrect, _) = ui.allocate_exact_size(Vec2::new(tw, 21.0), egui::Sense::hover());
+                                    ui.painter().rect_filled(hrect, Rounding::ZERO, Color32::from_rgb(245, 245, 245));
+                                    draw_crisp_hline(
+                                        ui.painter(),
+                                        hrect.left(),
+                                        hrect.right(),
+                                        hrect.bottom() - 1.0,
+                                        Color32::from_rgb(180, 180, 180),
+                                    );
 
-                                        for (label, x, w) in [
-                                            ("N.", hrect.left(), col_n),
-                                            ("Downloaded", hrect.left() + col_n, col_dl),
-                                            ("Info", hrect.left() + col_n + col_dl, col_info),
-                                        ] {
-                                            ui.painter().text(
-                                                Pos2::new(x + 6.0, hrect.center().y),
-                                                Align2::LEFT_CENTER,
-                                                label,
-                                                FontId::proportional(11.8),
-                                                TEXT_NORMAL,
-                                            );
-                                            ui.painter().line_segment(
-                                                [Pos2::new(x + w, hrect.top()), Pos2::new(x + w, hrect.bottom())],
-                                                Stroke::new(1.0, Color32::from_rgb(198, 198, 198)),
-                                            );
-                                        }
+                                    for (label, x, w) in [
+                                        ("N.", hrect.left(), col_n),
+                                        ("Downloaded", hrect.left() + col_n, col_dl),
+                                        ("Info", hrect.left() + col_n + col_dl, col_info),
+                                    ] {
+                                        draw_crisp_text(
+                                            ui.painter(),
+                                            Pos2::new(x + 6.0, hrect.center().y),
+                                            Align2::LEFT_CENTER,
+                                            label,
+                                            FontId::proportional(12.0),
+                                            TEXT_NORMAL,
+                                        );
+                                        draw_crisp_vline(
+                                            ui.painter(),
+                                            x + w - 1.0,
+                                            hrect.top(),
+                                            hrect.bottom(),
+                                            Color32::from_rgb(198, 198, 198),
+                                        );
+                                    }
 
-                                        ScrollArea::vertical()
-                                            .id_salt(("seg_tbl", id))
-                                            .max_height(132.0)
-                                            .auto_shrink([false, false])
-                                            .show(ui, |ui| {
-                                                for seg in &item.segments {
-                                                    let (rrect, _) = ui.allocate_exact_size(Vec2::new(tw, 18.0), egui::Sense::hover());
-                                                    let p = ui.painter();
-                                                    p.text(
-                                                        Pos2::new(rrect.left() + 8.0, rrect.center().y),
-                                                        Align2::LEFT_CENTER,
-                                                        seg.id.to_string(),
-                                                        FontId::proportional(11.8),
-                                                        TEXT_NORMAL,
-                                                    );
-                                                    p.text(
-                                                        Pos2::new(rrect.left() + col_n + 6.0, rrect.center().y),
-                                                        Align2::LEFT_CENTER,
-                                                        format_size_3dec(seg.downloaded),
-                                                        FontId::proportional(11.8),
-                                                        TEXT_NORMAL,
-                                                    );
-                                                    p.text(
-                                                        Pos2::new(rrect.left() + col_n + col_dl + 6.0, rrect.center().y),
-                                                        Align2::LEFT_CENTER,
-                                                        &seg.info,
-                                                        FontId::proportional(11.8),
-                                                        TEXT_NORMAL,
-                                                    );
-                                                }
-                                            });
-                                    });
+                                    ScrollArea::vertical()
+                                        .id_salt(("seg_tbl", id))
+                                        .max_height(132.0)
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            let font = FontId::proportional(12.0);
+                                            for seg in &item.segments {
+                                                let (rrect, _) = ui.allocate_exact_size(
+                                                    Vec2::new(tw, 18.0),
+                                                    egui::Sense::hover(),
+                                                );
+                                                let p = ui.painter();
+                                                draw_crisp_text(
+                                                    p,
+                                                    Pos2::new(rrect.left() + 8.0, rrect.center().y),
+                                                    Align2::LEFT_CENTER,
+                                                    seg.id.to_string(),
+                                                    font.clone(),
+                                                    TEXT_NORMAL,
+                                                );
+                                                draw_crisp_text(
+                                                    p,
+                                                    Pos2::new(rrect.left() + col_n + 6.0, rrect.center().y),
+                                                    Align2::LEFT_CENTER,
+                                                    format_size_3dec(seg.downloaded),
+                                                    font.clone(),
+                                                    TEXT_NORMAL,
+                                                );
+                                                draw_crisp_text(
+                                                    p,
+                                                    Pos2::new(rrect.left() + col_n + col_dl + 6.0, rrect.center().y),
+                                                    Align2::LEFT_CENTER,
+                                                    &seg.info,
+                                                    font.clone(),
+                                                    TEXT_NORMAL,
+                                                );
+                                            }
+                                        });
+                                });
+                                draw_crisp_rect_stroke(
+                                    ui.painter(),
+                                    tbl.response.rect,
+                                    Color32::from_rgb(142, 142, 142),
+                                );
                             }
                         }
 
                         ProgressTab::SpeedLimiter => {
-                            egui::Frame::none()
+                            let card = egui::Frame::none()
                                 .fill(WHITE)
-                                .stroke(Stroke::new(1.0, Color32::from_rgb(206, 206, 206)))
                                 .inner_margin(egui::Margin::same(16.0))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
@@ -318,7 +364,8 @@ pub fn render_progress_viewport(
                                         ui.label("Maximum download speed:");
                                         let resp = ui.add_enabled(
                                             enabled,
-                                            egui::TextEdit::singleline(&mut wstate.speed_limit_input).desired_width(80.0),
+                                            egui::TextEdit::singleline(&mut wstate.speed_limit_input)
+                                                .desired_width(80.0),
                                         );
                                         if resp.changed() {
                                             changed = true;
@@ -326,12 +373,26 @@ pub fn render_progress_viewport(
                                         ui.label("KBytes/sec");
                                     });
                                     ui.add_space(8.0);
-                                    if ui.add_enabled(enabled, egui::Checkbox::new(&mut remember, "Remember settings for this file")).changed() {
+                                    if ui
+                                        .add_enabled(
+                                            enabled,
+                                            egui::Checkbox::new(
+                                                &mut remember,
+                                                "Remember settings for this file",
+                                            ),
+                                        )
+                                        .changed()
+                                    {
                                         changed = true;
                                     }
 
                                     if changed {
-                                        let kb = wstate.speed_limit_input.trim().parse::<u64>().unwrap_or(512).max(1);
+                                        let kb = wstate
+                                            .speed_limit_input
+                                            .trim()
+                                            .parse::<u64>()
+                                            .unwrap_or(512)
+                                            .max(1);
                                         actions.push(ProgressAction::UpdateSpeedLimit {
                                             id,
                                             enabled,
@@ -340,12 +401,16 @@ pub fn render_progress_viewport(
                                         });
                                     }
                                 });
+                            draw_crisp_rect_stroke(
+                                ui.painter(),
+                                card.response.rect,
+                                Color32::from_rgb(204, 204, 204),
+                            );
                         }
 
                         ProgressTab::Completion => {
-                            egui::Frame::none()
+                            let card = egui::Frame::none()
                                 .fill(WHITE)
-                                .stroke(Stroke::new(1.0, Color32::from_rgb(206, 206, 206)))
                                 .inner_margin(egui::Margin::same(16.0))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
@@ -353,10 +418,24 @@ pub fn render_progress_viewport(
                                     let mut opts = item.completion_opts.clone();
                                     let mut changed = false;
 
-                                    changed |= ui.checkbox(&mut opts.show_complete_dialog, "Show Download Complete dialog").changed();
-                                    changed |= ui.checkbox(&mut opts.open_file, "Open file when download completes").changed();
-                                    changed |= ui.checkbox(&mut opts.open_folder, "Open folder when download completes").changed();
-                                    changed |= ui.checkbox(&mut opts.exit_app, "Exit Velocity when done").changed();
+                                    changed |= ui
+                                        .checkbox(
+                                            &mut opts.show_complete_dialog,
+                                            "Show Download Complete dialog",
+                                        )
+                                        .changed();
+                                    changed |= ui
+                                        .checkbox(&mut opts.open_file, "Open file when download completes")
+                                        .changed();
+                                    changed |= ui
+                                        .checkbox(
+                                            &mut opts.open_folder,
+                                            "Open folder when download completes",
+                                        )
+                                        .changed();
+                                    changed |= ui
+                                        .checkbox(&mut opts.exit_app, "Exit Velocity when done")
+                                        .changed();
                                     ui.add_space(6.0);
                                     ui.horizontal(|ui| {
                                         ui.label("Turn off computer when done:");
@@ -368,10 +447,34 @@ pub fn render_progress_viewport(
                                                 ShutdownMode::Shutdown => "Shut down",
                                             })
                                             .show_ui(ui, |ui| {
-                                                changed |= ui.selectable_value(&mut opts.shutdown_mode, ShutdownMode::None, "Do nothing").changed();
-                                                changed |= ui.selectable_value(&mut opts.shutdown_mode, ShutdownMode::Sleep, "Sleep").changed();
-                                                changed |= ui.selectable_value(&mut opts.shutdown_mode, ShutdownMode::Hibernate, "Hibernate").changed();
-                                                changed |= ui.selectable_value(&mut opts.shutdown_mode, ShutdownMode::Shutdown, "Shut down").changed();
+                                                changed |= ui
+                                                    .selectable_value(
+                                                        &mut opts.shutdown_mode,
+                                                        ShutdownMode::None,
+                                                        "Do nothing",
+                                                    )
+                                                    .changed();
+                                                changed |= ui
+                                                    .selectable_value(
+                                                        &mut opts.shutdown_mode,
+                                                        ShutdownMode::Sleep,
+                                                        "Sleep",
+                                                    )
+                                                    .changed();
+                                                changed |= ui
+                                                    .selectable_value(
+                                                        &mut opts.shutdown_mode,
+                                                        ShutdownMode::Hibernate,
+                                                        "Hibernate",
+                                                    )
+                                                    .changed();
+                                                changed |= ui
+                                                    .selectable_value(
+                                                        &mut opts.shutdown_mode,
+                                                        ShutdownMode::Shutdown,
+                                                        "Shut down",
+                                                    )
+                                                    .changed();
                                             });
                                     });
 
@@ -386,6 +489,11 @@ pub fn render_progress_viewport(
                                         });
                                     }
                                 });
+                            draw_crisp_rect_stroke(
+                                ui.painter(),
+                                card.response.rect,
+                                Color32::from_rgb(204, 204, 204),
+                            );
                         }
                     }
                 });
@@ -399,9 +507,9 @@ fn info_row(ui: &mut egui::Ui, label: &str, value: &str, value_color: Color32) {
             Vec2::new(108.0, 17.0),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
-                ui.label(egui::RichText::new(label).size(12.2).color(TEXT_NORMAL));
+                ui.label(egui::RichText::new(label).size(12.0).color(TEXT_NORMAL));
             },
         );
-        ui.label(egui::RichText::new(value).size(12.2).color(value_color));
+        ui.label(egui::RichText::new(value).size(12.0).color(value_color));
     });
 }
