@@ -399,75 +399,99 @@ impl Canvas {
 }
 
 pub fn render_toolbar_icon(icon: ToolbarIcon, enabled: bool) -> RgbaImage {
-    let mut c = Canvas::new(32, 32);
-    let dis = Col::rgb(176, 176, 176);
+    let mut c = Canvas::new(36, 36);
+    let dis = Col::rgb(168, 168, 168);
     let pick = |col: Col| if enabled { col } else { dis };
-    let sw = 1.65_f32;
+    let sw = 1.55_f32;
 
     match icon {
         ToolbarIcon::AddUrl => {
-            let col = pick(Col::rgb(66, 166, 152));
+            let col = pick(Col::rgb(79, 166, 154));
+            if enabled {
+                let fill = Col::rgb(227, 245, 242);
+                c.fill_rect(13.8, 3.8, 22.2, 32.2, fill);
+                c.fill_rect(3.8, 13.8, 32.2, 22.2, fill);
+            }
             let pts = [
-                (12.0, 2.5),
-                (20.0, 2.5),
-                (20.0, 12.0),
-                (29.5, 12.0),
-                (29.5, 20.0),
-                (20.0, 20.0),
-                (20.0, 29.5),
-                (12.0, 29.5),
-                (12.0, 20.0),
-                (2.5, 20.0),
-                (2.5, 12.0),
-                (12.0, 12.0),
+                (13.8, 3.6),
+                (22.2, 3.6),
+                (22.2, 13.8),
+                (32.4, 13.8),
+                (32.4, 22.2),
+                (22.2, 22.2),
+                (22.2, 32.4),
+                (13.8, 32.4),
+                (13.8, 22.2),
+                (3.6, 22.2),
+                (3.6, 13.8),
+                (13.8, 13.8),
             ];
             c.stroke_polyline(&pts, true, sw, col);
         }
         ToolbarIcon::Resume => {
-            let col = pick(Col::rgb(68, 154, 174));
-            // FIX #1: Only draw translucent fill when enabled so disabled Resume shows clean hollow circle + down arrow!
+            let col = pick(Col::rgb(72, 156, 184));
             if enabled {
-                c.fill_circle(16.0, 16.0, 13.2, Col::rgba(88, 182, 202, 24));
+                c.fill_circle(18.0, 18.0, 14.5, Col::rgb(228, 243, 248));
             }
-            c.stroke_circle(16.0, 16.0, 13.5, sw, col);
-            c.stroke_capsule(16.0, 8.5, 16.0, 22.0, sw, col);
-            c.stroke_polyline(&[(10.5, 17.0), (16.0, 22.5), (21.5, 17.0)], false, sw, col);
+            c.stroke_circle(18.0, 18.0, 14.6, sw, col);
+            c.stroke_capsule(18.0, 9.5, 18.0, 24.5, sw, col);
+            c.stroke_polyline(&[(11.8, 19.0), (18.0, 25.2), (24.2, 19.0)], false, sw, col);
         }
         ToolbarIcon::Stop => {
-            let col = pick(Col::rgb(206, 96, 96));
-            c.stroke_circle(16.0, 16.0, 13.5, sw, col);
-            c.stroke_rounded_rect(10.8, 10.8, 10.4, 10.4, 1.8, sw, col);
+            let col = pick(Col::rgb(200, 98, 98));
+            if enabled {
+                c.fill_circle(18.0, 18.0, 14.5, Col::rgb(251, 234, 234));
+            }
+            c.stroke_circle(18.0, 18.0, 14.6, sw, col);
+            c.stroke_rounded_rect(12.2, 12.2, 11.6, 11.6, 2.0, sw, col);
         }
         ToolbarIcon::StopAll => {
-            let col = pick(Col::rgb(198, 94, 100));
-            c.stroke_arc(16.5, 20.5, 8.5, 10.0, 175.0, sw, col);
-            c.stroke_rounded_rect(9.0, 6.0, 3.6, 12.0, 1.8, 1.45, col);
-            c.stroke_rounded_rect(12.9, 3.0, 3.6, 14.5, 1.8, 1.45, col);
-            c.stroke_rounded_rect(16.8, 3.8, 3.6, 13.8, 1.8, 1.45, col);
-            c.stroke_rounded_rect(20.7, 7.2, 3.5, 11.2, 1.75, 1.45, col);
-            c.stroke_polyline(&[(8.8, 22.0), (4.0, 15.6), (6.5, 13.2), (9.6, 17.6)], false, 1.45, col);
+            let col = pick(Col::rgb(200, 98, 104));
+            if enabled {
+                let fill = Col::rgb(251, 236, 238);
+                c.fill_circle(18.5, 22.8, 9.2, fill);
+                c.fill_rounded_rect(10.0, 7.2, 4.0, 13.0, 2.0, fill);
+                c.fill_rounded_rect(14.3, 4.0, 4.0, 15.8, 2.0, fill);
+                c.fill_rounded_rect(18.6, 4.8, 4.0, 15.0, 2.0, fill);
+                c.fill_rounded_rect(22.9, 8.6, 3.8, 12.2, 1.9, fill);
+            }
+            c.stroke_arc(18.5, 23.0, 9.2, 8.0, 175.0, sw, col);
+            c.stroke_rounded_rect(10.0, 7.0, 4.0, 13.2, 2.0, 1.4, col);
+            c.stroke_rounded_rect(14.3, 3.8, 4.0, 16.0, 2.0, 1.4, col);
+            c.stroke_rounded_rect(18.6, 4.6, 4.0, 15.2, 2.0, 1.4, col);
+            c.stroke_rounded_rect(22.9, 8.4, 3.8, 12.4, 1.9, 1.4, col);
+            c.stroke_polyline(&[(9.8, 24.4), (4.4, 17.5), (7.2, 14.8), (10.6, 19.6)], false, 1.4, col);
         }
         ToolbarIcon::Delete => {
-            let col = pick(Col::rgb(218, 98, 86));
-            c.stroke_rounded_rect(12.5, 3.0, 7.0, 3.4, 1.2, 1.45, col);
-            c.stroke_capsule(5.5, 7.0, 26.5, 7.0, sw, col);
-            c.stroke_polyline(&[(8.0, 7.5), (9.8, 27.5), (22.2, 27.5), (24.0, 7.5)], false, sw, col);
-            c.stroke_capsule(13.0, 12.0, 13.5, 23.0, 1.35, col);
-            c.stroke_capsule(16.0, 12.0, 16.0, 23.0, 1.35, col);
-            c.stroke_capsule(19.0, 12.0, 18.5, 23.0, 1.35, col);
+            let col = pick(Col::rgb(214, 104, 92));
+            if enabled {
+                c.fill_rounded_rect(9.4, 8.8, 17.2, 21.8, 1.6, Col::rgb(251, 236, 232));
+            }
+            c.stroke_rounded_rect(14.0, 3.6, 8.0, 3.8, 1.4, 1.4, col);
+            c.stroke_capsule(6.4, 8.0, 29.6, 8.0, sw, col);
+            c.stroke_polyline(&[(9.0, 8.5), (10.8, 30.8), (25.2, 30.8), (27.0, 8.5)], false, sw, col);
+            c.stroke_capsule(14.6, 13.4, 15.2, 26.0, 1.3, col);
+            c.stroke_capsule(18.0, 13.4, 18.0, 26.0, 1.3, col);
+            c.stroke_capsule(21.4, 13.4, 20.8, 26.0, 1.3, col);
         }
         ToolbarIcon::DeleteCompleted => {
-            let col = pick(Col::rgb(202, 62, 126));
-            c.stroke_rounded_rect(12.5, 3.0, 7.0, 3.4, 1.2, 1.45, col);
-            c.stroke_capsule(5.5, 7.0, 26.5, 7.0, sw, col);
-            c.stroke_polyline(&[(8.0, 7.5), (9.8, 27.5), (22.2, 27.5), (24.0, 7.5)], false, sw, col);
-            c.stroke_polyline(&[(11.8, 17.5), (15.0, 21.0), (20.8, 13.8)], false, 1.8, col);
+            let col = pick(Col::rgb(196, 68, 126));
+            if enabled {
+                c.fill_rounded_rect(9.4, 8.8, 17.2, 21.8, 1.6, Col::rgb(252, 234, 242));
+            }
+            c.stroke_rounded_rect(14.0, 3.6, 8.0, 3.8, 1.4, 1.4, col);
+            c.stroke_capsule(6.4, 8.0, 29.6, 8.0, sw, col);
+            c.stroke_polyline(&[(9.0, 8.5), (10.8, 30.8), (25.2, 30.8), (27.0, 8.5)], false, sw, col);
+            c.stroke_polyline(&[(13.2, 19.8), (16.8, 23.6), (23.2, 15.6)], false, 1.8, col);
         }
         ToolbarIcon::Options => {
-            let col = pick(Col::rgb(108, 92, 196));
+            let col = pick(Col::rgb(111, 98, 196));
+            if enabled {
+                c.fill_circle(18.0, 18.0, 11.4, Col::rgb(236, 234, 249));
+            }
             let n = 8usize;
-            let outer = 13.6_f32;
-            let inner = 10.2_f32;
+            let outer = 15.0_f32;
+            let inner = 11.2_f32;
             let mut pts = Vec::with_capacity(n * 4);
             for i in 0..n {
                 let a0 = (i as f32 / n as f32) * std::f32::consts::TAU;
@@ -475,63 +499,95 @@ pub fn render_toolbar_icon(icon: ToolbarIcon, enabled: bool) -> RgbaImage {
                 let angles = [a0, a0 + step * 0.22, a0 + step * 0.48, a0 + step * 0.70];
                 let radii = [inner, outer, outer, inner];
                 for (a, r) in angles.iter().zip(radii.iter()) {
-                    pts.push((16.0 + a.cos() * r, 16.0 + a.sin() * r));
+                    pts.push((18.0 + a.cos() * r, 18.0 + a.sin() * r));
                 }
             }
-            c.stroke_polyline(&pts, true, 1.55, col);
-            c.stroke_circle(16.0, 16.0, 5.2, 1.55, col);
+            c.stroke_polyline(&pts, true, 1.5, col);
+            if enabled {
+                c.fill_circle(18.0, 18.0, 5.6, Col::rgb(240, 240, 240));
+            }
+            c.stroke_circle(18.0, 18.0, 5.8, 1.5, col);
         }
         ToolbarIcon::Scheduler => {
             let col = pick(Col::rgb(154, 108, 168));
-            let hands = pick(Col::rgb(212, 112, 104));
-            c.stroke_circle(16.0, 17.0, 11.4, sw, col);
-            c.stroke_arc(7.5, 8.2, 4.6, 155.0, 295.0, sw, col);
-            c.stroke_arc(24.5, 8.2, 4.6, 245.0, 385.0, sw, col);
-            c.stroke_capsule(8.0, 26.2, 6.2, 28.8, sw, col);
-            c.stroke_capsule(24.0, 26.2, 25.8, 28.8, sw, col);
-            c.fill_circle(16.0, 9.0, 1.0, col);
-            c.fill_circle(16.0, 25.0, 1.0, col);
-            c.fill_circle(8.0, 17.0, 1.0, col);
-            c.fill_circle(24.0, 17.0, 1.0, col);
-            c.stroke_capsule(16.0, 17.0, 16.0, 11.0, 1.65, hands);
-            c.stroke_capsule(16.0, 17.0, 20.6, 19.6, 1.65, hands);
-            c.fill_circle(16.0, 17.0, 1.5, hands);
+            let hands = pick(Col::rgb(212, 114, 104));
+            if enabled {
+                c.fill_circle(18.0, 19.0, 12.6, Col::rgb(243, 236, 246));
+            }
+            c.stroke_circle(18.0, 19.0, 12.7, sw, col);
+            c.stroke_arc(8.4, 9.2, 5.0, 155.0, 295.0, sw, col);
+            c.stroke_arc(27.6, 9.2, 5.0, 245.0, 385.0, sw, col);
+            c.stroke_capsule(9.0, 29.2, 7.0, 32.2, sw, col);
+            c.stroke_capsule(27.0, 29.2, 29.0, 32.2, sw, col);
+            c.fill_circle(18.0, 10.0, 1.1, col);
+            c.fill_circle(18.0, 28.0, 1.1, col);
+            c.fill_circle(9.0, 19.0, 1.1, col);
+            c.fill_circle(27.0, 19.0, 1.1, col);
+            c.stroke_capsule(18.0, 19.0, 18.0, 12.5, 1.6, hands);
+            c.stroke_capsule(18.0, 19.0, 23.0, 22.0, 1.6, hands);
+            c.fill_circle(18.0, 19.0, 1.6, hands);
         }
         ToolbarIcon::StartQueue => {
-            let col = pick(Col::rgb(80, 156, 176));
-            c.stroke_rounded_rect(4.0, 4.0, 16.5, 16.5, 2.0, 1.5, col);
+            let col = pick(Col::rgb(84, 158, 180));
             if enabled {
-                c.fill_rounded_rect(9.0, 9.0, 16.5, 16.5, 2.0, Col::rgba(110, 190, 208, 26));
+                c.fill_rounded_rect(4.5, 4.5, 18.5, 18.5, 2.0, Col::rgb(231, 244, 247));
             }
-            c.stroke_rounded_rect(9.0, 9.0, 16.5, 16.5, 2.0, 1.5, col);
-            c.fill_rounded_rect(19.5, 15.5, 8.5, 13.5, 2.0, Col::rgb(245, 246, 247));
-            c.stroke_capsule(23.8, 16.5, 23.8, 28.0, 1.75, col);
-            c.stroke_polyline(&[(19.0, 23.5), (23.8, 28.2), (28.6, 23.5)], false, 1.75, col);
+            c.stroke_rounded_rect(4.5, 4.5, 18.5, 18.5, 2.0, 1.45, col);
+            if enabled {
+                c.fill_rounded_rect(10.0, 10.0, 18.5, 18.5, 2.0, Col::rgb(231, 244, 247));
+            } else {
+                c.fill_rounded_rect(10.0, 10.0, 18.5, 18.5, 2.0, Col::rgb(240, 240, 240));
+            }
+            c.stroke_rounded_rect(10.0, 10.0, 18.5, 18.5, 2.0, 1.45, col);
+            c.fill_rounded_rect(22.0, 17.5, 9.5, 14.5, 2.0, Col::rgb(240, 240, 240));
+            c.stroke_capsule(26.8, 18.5, 26.8, 31.2, 1.7, col);
+            c.stroke_polyline(&[(21.5, 26.2), (26.8, 31.5), (32.1, 26.2)], false, 1.7, col);
         }
         ToolbarIcon::StopQueue => {
-            let col = pick(Col::rgb(142, 102, 168));
-            let accent = pick(Col::rgb(198, 78, 126));
-            c.stroke_rounded_rect(4.0, 4.0, 16.5, 16.5, 2.0, 1.5, col);
-            c.stroke_rounded_rect(9.0, 9.0, 16.5, 16.5, 2.0, 1.5, col);
-            c.fill_rounded_rect(18.0, 18.0, 11.0, 11.0, 1.6, Col::rgb(245, 246, 247));
-            c.stroke_rounded_rect(19.0, 19.0, 9.0, 9.0, 1.5, 1.85, accent);
+            let col = pick(Col::rgb(142, 106, 168));
+            let accent = pick(Col::rgb(196, 76, 126));
+            if enabled {
+                c.fill_rounded_rect(4.5, 4.5, 18.5, 18.5, 2.0, Col::rgb(239, 234, 245));
+            }
+            c.stroke_rounded_rect(4.5, 4.5, 18.5, 18.5, 2.0, 1.45, col);
+            if enabled {
+                c.fill_rounded_rect(10.0, 10.0, 18.5, 18.5, 2.0, Col::rgb(251, 234, 240));
+            } else {
+                c.fill_rounded_rect(10.0, 10.0, 18.5, 18.5, 2.0, Col::rgb(240, 240, 240));
+            }
+            c.stroke_rounded_rect(10.0, 10.0, 18.5, 18.5, 2.0, 1.45, col);
+            c.fill_rounded_rect(20.0, 20.0, 12.2, 12.2, 1.8, Col::rgb(240, 240, 240));
+            if enabled {
+                c.fill_rounded_rect(21.2, 21.2, 9.8, 9.8, 1.5, Col::rgb(251, 234, 240));
+            }
+            c.stroke_rounded_rect(21.2, 21.2, 9.8, 9.8, 1.5, 1.8, accent);
         }
         ToolbarIcon::TellAFriend => {
-            let col = pick(Col::rgb(100, 118, 202));
-            c.stroke_rounded_rect(4.0, 14.0, 6.2, 13.5, 1.2, 1.55, col);
+            let col = pick(Col::rgb(107, 122, 201));
+            if enabled {
+                let fill = Col::rgb(234, 239, 249);
+                c.fill_rounded_rect(4.6, 15.8, 6.8, 14.8, 1.2, fill);
+                c.fill_rounded_rect(11.4, 14.2, 19.2, 16.4, 3.0, fill);
+                c.fill_rounded_rect(15.2, 5.4, 5.0, 10.0, 2.4, fill);
+            }
+            c.stroke_rounded_rect(4.6, 15.8, 6.8, 14.8, 1.2, 1.5, col);
             let pts = [
-                (10.2, 15.2),
-                (15.2, 4.8),
-                (17.8, 5.2),
-                (18.2, 7.6),
-                (17.0, 12.6),
-                (26.4, 12.6),
-                (28.0, 14.8),
-                (26.8, 25.0),
-                (24.6, 27.2),
-                (10.2, 27.2),
+                (11.4, 17.0),
+                (17.0, 5.4),
+                (19.8, 5.8),
+                (20.4, 8.6),
+                (19.0, 14.2),
+                (29.2, 14.2),
+                (31.2, 16.5),
+                (29.8, 28.0),
+                (27.2, 30.6),
+                (11.4, 30.6),
             ];
-            c.stroke_polyline(&pts, true, 1.55, col);
+            c.stroke_polyline(&pts, true, 1.5, col);
+            // 3 subtle horizontal finger-crease marks matching IDM live ref!
+            c.stroke_capsule(24.5, 18.4, 29.8, 18.4, 1.0, col);
+            c.stroke_capsule(24.2, 22.4, 29.4, 22.4, 1.0, col);
+            c.stroke_capsule(23.8, 26.4, 28.8, 26.4, 1.0, col);
         }
     }
     c.finish()
@@ -609,11 +665,19 @@ fn render_tree_video() -> RgbaImage {
 }
 
 fn render_tree_grabber() -> RgbaImage {
+    // Classic yellow folder with blue 'e' globe badge matching IDM 6.43 live ref!
     let mut c = Canvas::new(16, 16);
-    c.fill_circle(8.0, 8.0, 6.2, Col::rgb(42, 138, 214));
-    c.stroke_circle(8.0, 8.0, 6.2, 0.9, Col::rgb(18, 76, 138));
-    c.stroke_capsule(4.5, 8.0, 11.5, 8.0, 1.6, Col::WHITE);
-    c.stroke_arc(8.0, 8.0, 3.5, 35.0, 320.0, 1.5, Col::WHITE);
+    let border = Col::rgb(168, 128, 42);
+    c.fill_rounded_rect(1.0, 2.5, 6.5, 3.8, 0.8, Col::rgb(232, 186, 68));
+    c.stroke_rounded_rect(1.0, 2.5, 6.5, 3.8, 0.8, 0.85, border);
+    c.fill_rounded_rect(1.0, 4.5, 13.2, 9.5, 1.0, Col::rgb(245, 208, 92));
+    c.fill_rect(2.0, 5.4, 13.2, 6.6, Col::rgb(255, 232, 142));
+    c.stroke_rounded_rect(1.0, 4.5, 13.2, 9.5, 1.0, 0.9, border);
+    // Blue 'e' globe badge on bottom-right
+    c.fill_circle(11.0, 10.6, 4.3, Col::rgb(42, 138, 214));
+    c.stroke_circle(11.0, 10.6, 4.3, 0.75, Col::rgb(18, 76, 138));
+    c.stroke_capsule(8.6, 10.6, 13.4, 10.6, 1.1, Col::WHITE);
+    c.stroke_arc(11.0, 10.6, 2.3, 30.0, 320.0, 1.0, Col::WHITE);
     c.finish()
 }
 

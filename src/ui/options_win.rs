@@ -38,8 +38,10 @@ const IDC_OP_HELP: usize = 6003;
 const IDC_OP_RESTART: usize = 6010;
 const IDC_OP_KEYS: usize = 6011;
 const IDC_OP_EDIT_MENU: usize = 6012;
+const IDC_OP_ADD_BROWSER: usize = 6013;
 const IDC_OP_EX_NEW: usize = 6020;
 const IDC_OP_EX_DEL: usize = 6021;
+const IDC_OP_EX_EDIT: usize = 6023;
 const IDC_OP_LIM_CHK: usize = 6022;
 const IDC_OP_SAV_CAT: usize = 6030;
 const IDC_OP_SAV_BROWSE: usize = 6031;
@@ -237,9 +239,9 @@ pub fn open_options_window(owner: HWND) {
             "",
             WS_CHILD | WS_BORDER | LVS_REPORT | LVS_NOCOLUMNHEADER | LVS_SINGLESEL,
             38,
-            226,
+            224,
             398,
-            138,
+            120,
             hwnd,
             0,
             font,
@@ -257,15 +259,17 @@ pub fn open_options_window(owner: HWND) {
                 SendMessageW(gen_browsers_lv, windows_sys::Win32::UI::Controls::LVM_SETITEMSTATE, i, &item as *const _ as isize);
             }
         }
-        let g_k_lbl = create_child(0, "STATIC", "Customize keys to prevent or force downloading with Velocity", WS_CHILD, 38, 380, 316, 18, hwnd, 0, font);
-        let g_k_btn = create_child(0, "BUTTON", "Keys...", WS_CHILD | BS_PUSHBUTTON as u32, 358, 376, 78, 24, hwnd, IDC_OP_KEYS, font);
+        let g_add_br = create_child(0, "BUTTON", "Add browser...", WS_CHILD | BS_PUSHBUTTON as u32, 330, 350, 106, 24, hwnd, IDC_OP_ADD_BROWSER, font);
+        let g_sep = create_child(0, "STATIC", "", WS_CHILD | SS_ETCHEDHORZ, 38, 380, 398, 2, hwnd, 0, font);
+        let g_k_lbl = create_child(0, "STATIC", "Customize keys to prevent or force downloading with Velocity", WS_CHILD, 38, 390, 316, 18, hwnd, 0, font);
+        let g_k_btn = create_child(0, "BUTTON", "Keys...", WS_CHILD | BS_PUSHBUTTON as u32, 358, 386, 78, 24, hwnd, IDC_OP_KEYS, font);
         let g_m_lbl = create_child(0, "STATIC", "Customize Velocity menu items in context menu of browsers", WS_CHILD, 32, 434, 330, 18, hwnd, 0, font);
         let g_m_btn = create_child(0, "BUTTON", "Edit...", WS_CHILD | BS_PUSHBUTTON as u32, 366, 430, 82, 24, hwnd, IDC_OP_EDIT_MENU, font);
         let g_p_lbl = create_child(0, "STATIC", "Customize Velocity Download panels in browsers", WS_CHILD, 32, 464, 330, 18, hwnd, 0, font);
         let g_p_btn = create_child(0, "BUTTON", "Edit...", WS_CHILD | BS_PUSHBUTTON as u32, 366, 460, 82, 24, hwnd, IDC_OP_EDIT_MENU, font);
         panels[4] = vec![
-            g_int, g_rst, gen_startup, gen_clip, g_grp, gen_browsers_lv, g_k_lbl, g_k_btn,
-            g_m_lbl, g_m_btn, g_p_lbl, g_p_btn,
+            g_int, g_rst, gen_startup, gen_clip, g_grp, gen_browsers_lv, g_add_br, g_sep,
+            g_k_lbl, g_k_btn, g_m_lbl, g_m_btn, g_p_lbl, g_p_btn,
         ];
 
         // --- TAB 5: File types ---
@@ -343,6 +347,7 @@ pub fn open_options_window(owner: HWND) {
         }
         let cn_new = create_child(0, "BUTTON", "New", WS_CHILD | BS_PUSHBUTTON as u32, 354, 194, 82, 26, hwnd, IDC_OP_EX_NEW, font);
         let cn_del = create_child(0, "BUTTON", "Delete", WS_CHILD | BS_PUSHBUTTON as u32, 354, 228, 82, 26, hwnd, IDC_OP_EX_DEL, font);
+        let cn_edit = create_child(0, "BUTTON", "Edit", WS_CHILD | BS_PUSHBUTTON as u32, 354, 262, 82, 26, hwnd, IDC_OP_EX_EDIT, font);
 
         let cn_lgrp = create_child(0, "BUTTON", "", WS_CHILD | BS_GROUPBOX as u32, 26, 366, 422, 114, hwnd, 0, font);
         let conn_lim_check = create_child(0, "BUTTON", "Download limits", WS_CHILD | BS_AUTOCHECKBOX as u32, 36, 362, 120, 18, hwnd, IDC_OP_LIM_CHK, font);
@@ -360,7 +365,7 @@ pub fn open_options_window(owner: HWND) {
         EnableWindow(conn_lim_hr, lim_en);
         EnableWindow(conn_lim_warn, lim_en);
         panels[8] = vec![
-            cn_grp, cn_ml, conn_max_combo, cn_exl, conn_ex_lv, cn_new, cn_del, cn_lgrp,
+            cn_grp, cn_ml, conn_max_combo, cn_exl, conn_ex_lv, cn_new, cn_del, cn_edit, cn_lgrp,
             conn_lim_check, cl_t1, conn_lim_mb, cl_t2, cl_t3, conn_lim_hr, cl_t4, conn_lim_warn,
         ];
 
@@ -520,20 +525,78 @@ unsafe extern "system" fn options_proc(
                         });
                     }
                 }
-                IDC_OP_EX_NEW => {
-                    APP.with(|c| {
-                        if let Some(ow) = c.borrow_mut().as_mut().unwrap().options_win.as_mut() {
-                            ow.draft.connection.exceptions.push(ServerException {
-                                server: "example.com".to_string(),
-                                max_connections: 8,
+                IDC_OP_ADD_BROWSER => {
+                    if let Some(name) = crate::ui::download_info_win::prompt_single_text(hwnd, "Add Browser", "Browser executable or name:", "") {
+                        let trimmed = name.trim().to_string();
+                        if !trimmed.is_empty() {
+                            APP.with(|c| {
+                                if let Some(ow) = c.borrow_mut().as_mut().unwrap().options_win.as_mut() {
+                                    let idx = ow.draft.general.captured_browsers.len();
+                                    ow.draft.general.captured_browsers.push((trimmed.clone(), true));
+                                    lv_insert_row(ow.gen_browsers_lv, idx as i32, &trimmed, -1);
+                                    let mut item: windows_sys::Win32::UI::Controls::LVITEMW = std::mem::zeroed();
+                                    item.state = 2u32 << 12;
+                                    item.stateMask = 0xF000;
+                                    SendMessageW(ow.gen_browsers_lv, windows_sys::Win32::UI::Controls::LVM_SETITEMSTATE, idx, &item as *const _ as isize);
+                                }
                             });
-                            SendMessageW(ow.conn_ex_lv, LVM_DELETEALLITEMS, 0, 0);
-                            for (i, ex) in ow.draft.connection.exceptions.iter().enumerate() {
-                                lv_insert_row(ow.conn_ex_lv, i as i32, &ex.server, -1);
-                                lv_set_subitem(ow.conn_ex_lv, i as i32, 1, &ex.max_connections.to_string(), -2);
+                        }
+                    }
+                }
+                IDC_OP_EX_NEW | IDC_OP_EX_EDIT => {
+                    let existing = if id == IDC_OP_EX_EDIT {
+                        APP.with(|c| {
+                            let opt = c.borrow();
+                            let ow = opt.as_ref()?.options_win.as_ref()?;
+                            let idx = SendMessageW(ow.conn_ex_lv, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize) as i32;
+                            if idx >= 0 {
+                                ow.draft.connection.exceptions.get(idx as usize).map(|e| (idx as usize, e.server.clone(), e.max_connections))
+                            } else {
+                                None
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    if id == IDC_OP_EX_EDIT && existing.is_none() {
+                        return 0;
+                    }
+                    let def_srv = existing.as_ref().map(|x| x.1.as_str()).unwrap_or("example.com");
+                    let def_num = existing.as_ref().map(|x| x.2.to_string()).unwrap_or_else(|| "8".to_string());
+                    if let Some(srv) = crate::ui::download_info_win::prompt_single_text(
+                        hwnd,
+                        if id == IDC_OP_EX_EDIT { "Edit Server Exception" } else { "New Server Exception" },
+                        "Server domain (e.g. example.com):",
+                        def_srv,
+                    ) {
+                        if let Some(num_s) = crate::ui::download_info_win::prompt_single_text(
+                            hwnd,
+                            "Max Connections",
+                            "Maximum connections (1-32):",
+                            &def_num,
+                        ) {
+                            let n = num_s.trim().parse::<u32>().unwrap_or(8).clamp(1, 32);
+                            let entry = ServerException { server: srv.trim().to_string(), max_connections: n };
+                            if !entry.server.is_empty() {
+                                APP.with(|c| {
+                                    if let Some(ow) = c.borrow_mut().as_mut().unwrap().options_win.as_mut() {
+                                        if let Some((idx, _, _)) = existing {
+                                            if let Some(slot) = ow.draft.connection.exceptions.get_mut(idx) {
+                                                *slot = entry;
+                                            }
+                                        } else {
+                                            ow.draft.connection.exceptions.push(entry);
+                                        }
+                                        SendMessageW(ow.conn_ex_lv, LVM_DELETEALLITEMS, 0, 0);
+                                        for (i, ex) in ow.draft.connection.exceptions.iter().enumerate() {
+                                            lv_insert_row(ow.conn_ex_lv, i as i32, &ex.server, -1);
+                                            lv_set_subitem(ow.conn_ex_lv, i as i32, 1, &ex.max_connections.to_string(), -2);
+                                        }
+                                    }
+                                });
                             }
                         }
-                    });
+                    }
                 }
                 IDC_OP_EX_DEL => {
                     APP.with(|c| {

@@ -456,6 +456,16 @@ unsafe extern "system" fn white_card_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut rc: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut rc);
+            fill_solid(hdc, &rc, rgb(255, 255, 255));
+            draw_rect_border(hdc, &rc, rgb(208, 208, 208));
+            EndPaint(hwnd, &ps);
+            0
+        }
         WM_CTLCOLORSTATIC => {
             let hdc = wparam as HDC;
             let cid = windows_sys::Win32::UI::WindowsAndMessaging::GetDlgCtrlID(lparam as HWND);

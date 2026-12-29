@@ -13,13 +13,14 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{CreateSolidBrush, SetBkColor, SetTextColor, HDC};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, LoadCursorW, RegisterClassExW,
-    SendMessageW, SetWindowPos, ShowWindow, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX,
-    BS_DEFPUSHBUTTON, BS_GROUPBOX, BS_PUSHBUTTON, CB_ADDSTRING,
-    CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST, ES_AUTOHSCROLL, ES_MULTILINE,
-    ES_READONLY, ICON_SMALL, IDC_ARROW, STM_SETICON, SWP_NOMOVE,
-    SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_SETICON,
-    WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+    GetWindowLongPtrW, IsWindow, LoadCursorW, RegisterClassExW, SendMessageW, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TranslateMessage, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX,
+    BS_DEFPUSHBUTTON, BS_GROUPBOX, BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT,
+    CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST, ES_AUTOHSCROLL, ES_MULTILINE, ES_READONLY,
+    GWLP_USERDATA, ICON_SMALL, IDC_ARROW, MSG, STM_SETICON, SWP_NOMOVE, SWP_NOZORDER, SW_HIDE,
+    SW_SHOW, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_SETICON, WNDCLASSEXW, WS_BORDER,
+    WS_CAPTION, WS_CHILD, WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
 };
 
 const BST_UNCHECKED: u32 = 0;
@@ -29,6 +30,7 @@ const SS_RIGHT: u32 = 0x02;
 const SS_ICON: u32 = 0x03;
 
 const IDC_DI_CAT: usize = 4001;
+const IDC_DI_ADD_CAT: usize = 4008;
 const IDC_DI_BROWSE: usize = 4002;
 const IDC_DI_REM_CHK: usize = 4003;
 const IDC_DI_PREVIEW: usize = 4004;
@@ -118,7 +120,7 @@ pub fn open_download_info_window(
         create_child(0, "STATIC", "URL", WS_CHILD | WS_VISIBLE | SS_RIGHT as u32, 10, 17, 68, 18, hwnd, 0, font);
         let url_edit = create_child(0, "EDIT", &url, WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL as u32, 86, 14, 344, 22, hwnd, 0, font);
 
-        // Category
+        // Category + [+] button matching Screenshot #4
         create_child(0, "STATIC", "Category", WS_CHILD | WS_VISIBLE | SS_RIGHT as u32, 10, 46, 68, 18, hwnd, 0, font);
         let cat_combo = create_child(0, "COMBOBOX", "", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST as u32, 86, 43, 210, 180, hwnd, IDC_DI_CAT, font);
         let mut sel_idx = 0usize;
@@ -129,6 +131,7 @@ pub fn open_download_info_window(
             }
         }
         SendMessageW(cat_combo, CB_SETCURSEL, sel_idx, 0);
+        create_child(0, "BUTTON", "+", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 302, 42, 26, 23, hwnd, IDC_DI_ADD_CAT, font);
 
         // Save As
         create_child(0, "STATIC", "Save As", WS_CHILD | WS_VISIBLE | SS_RIGHT as u32, 10, 75, 68, 18, hwnd, 0, font);
@@ -304,6 +307,32 @@ unsafe extern "system" fn download_info_proc(
                         }
                     }
                 });
+            } else if id == IDC_DI_ADD_CAT {
+                if let Some(new_cat) = prompt_single_text(hwnd, "New Category", "Enter category name:", "") {
+                    let trimmed = new_cat.trim().to_string();
+                    if !trimmed.is_empty() {
+                        APP.with(|c| {
+                            let mut opt = c.borrow_mut();
+                            let a = opt.as_mut().unwrap();
+                            if !a.settings.all_categories().iter().any(|x| x.eq_ignore_ascii_case(&trimmed)) {
+                                a.settings.custom_categories.push(trimmed.clone());
+                                a.sync_settings();
+                            }
+                            if let Some(di) = a.download_info.as_mut() {
+                                di.category = trimmed.clone();
+                                SendMessageW(di.cat_combo, CB_RESETCONTENT, 0, 0);
+                                let cats = a.settings.all_categories();
+                                let mut idx = 0usize;
+                                for (i, cn) in cats.iter().enumerate() {
+                                    SendMessageW(di.cat_combo, CB_ADDSTRING, 0, to_wide(cn).as_ptr() as isize);
+                                    if cn == &trimmed { idx = i; }
+                                }
+                                SendMessageW(di.cat_combo, CB_SETCURSEL, idx, 0);
+                                set_window_text(di.rem_check, &format!("Remember this path for \"{trimmed}\" category"));
+                            }
+                        });
+                    }
+                }
             } else if id == IDC_DI_REM_CHK {
                 APP.with(|c| {
                     if let Some(di) = c.borrow().as_ref().and_then(|a| a.download_info.as_ref()) {
@@ -409,6 +438,138 @@ unsafe extern "system" fn download_info_proc(
                 }
             });
             DestroyWindow(hwnd);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+struct PromptState {
+    edit: HWND,
+    done: bool,
+    result: Option<String>,
+}
+
+const IDC_PR_OK: usize = 9101;
+const IDC_PR_CANCEL: usize = 9102;
+
+pub fn prompt_single_text(owner: HWND, title: &str, label: &str, initial: &str) -> Option<String> {
+    let hinst = get_hinstance();
+    let cls = to_wide("VelocityPromptDlg");
+    unsafe {
+        RegisterClassExW(&WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(prompt_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: null_mut(),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: CreateSolidBrush(rgb(240, 240, 240)),
+            lpszMenuName: null(),
+            lpszClassName: cls.as_ptr(),
+            hIconSm: null_mut(),
+        });
+
+        let (font, icon_sm) = APP.with(|c| {
+            let opt = c.borrow();
+            let a = opt.as_ref().unwrap();
+            (a.font_ui, a.icons.app_icon_small)
+        });
+
+        let hwnd = CreateWindowExW(
+            0,
+            cls.as_ptr(),
+            to_wide(title).as_ptr(),
+            WS_CAPTION | WS_SYSMENU,
+            340,
+            260,
+            340,
+            142,
+            owner,
+            null_mut(),
+            hinst,
+            null_mut(),
+        );
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, icon_sm as isize);
+
+        create_child(0, "STATIC", label, WS_CHILD | WS_VISIBLE, 14, 14, 298, 18, hwnd, 0, font);
+        let edit = create_child(
+            0,
+            "EDIT",
+            initial,
+            WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL as u32,
+            14,
+            36,
+            296,
+            22,
+            hwnd,
+            0,
+            font,
+        );
+        create_child(0, "BUTTON", "OK", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON as u32, 148, 68, 76, 25, hwnd, IDC_PR_OK, font);
+        create_child(0, "BUTTON", "Cancel", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 234, 68, 76, 25, hwnd, IDC_PR_CANCEL, font);
+
+        let mut state = PromptState {
+            edit,
+            done: false,
+            result: None,
+        };
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut state as *mut PromptState as isize);
+        EnableWindow(owner, 0);
+        ShowWindow(hwnd, SW_SHOW);
+
+        let mut msg: MSG = std::mem::zeroed();
+        while !state.done && IsWindow(hwnd) != 0 && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        EnableWindow(owner, 1);
+        if IsWindow(hwnd) != 0 {
+            DestroyWindow(hwnd);
+        }
+        state.result
+    }
+}
+
+unsafe extern "system" fn prompt_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_CTLCOLORSTATIC => {
+            let hdc = wparam as HDC;
+            SetBkColor(hdc, rgb(240, 240, 240));
+            SetTextColor(hdc, rgb(20, 20, 20));
+            APP.with(|c| c.borrow().as_ref().map(|a| a.brush_bg as LRESULT).unwrap_or(0))
+        }
+        WM_COMMAND => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PromptState;
+            if !ptr.is_null() {
+                let st = &mut *ptr;
+                match wparam & 0xFFFF {
+                    IDC_PR_OK => {
+                        st.result = Some(get_window_text(st.edit));
+                        st.done = true;
+                    }
+                    IDC_PR_CANCEL => {
+                        st.result = None;
+                        st.done = true;
+                    }
+                    _ => {}
+                }
+            }
+            0
+        }
+        WM_CLOSE => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PromptState;
+            if !ptr.is_null() {
+                (*ptr).done = true;
+            }
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),

@@ -25,25 +25,26 @@ use windows_sys::Win32::Graphics::Gdi::{
     SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::UI::Controls::{
-    HTREEITEM, LVN_COLUMNCLICK, LVN_ITEMCHANGED, LVM_DELETEALLITEMS, LVM_SETEXTENDEDLISTVIEWSTYLE,
-    LVM_SETIMAGELIST, LVSIL_SMALL, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_GRIDLINES,
-    LVS_EX_SUBITEMIMAGES, LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL, NMLISTVIEW, NMHDR,
-    NMTREEVIEWW, NM_DBLCLK, NM_RCLICK, TVE_EXPAND, TVGN_CARET, TVM_EXPAND, TVM_SELECTITEM,
-    TVM_SETIMAGELIST, TVN_SELCHANGEDW, TVSIL_NORMAL, TVS_HASBUTTONS, TVS_HASLINES,
-    TVS_LINESATROOT, TVS_SHOWSELALWAYS, WC_LISTVIEWW, WC_TREEVIEWW,
+    HTREEITEM, LVN_COLUMNCLICK, LVN_ITEMCHANGED, LVM_DELETEALLITEMS, LVM_SETCOLUMNWIDTH,
+    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVSIL_SMALL, LVS_EX_DOUBLEBUFFER,
+    LVS_EX_FULLROWSELECT, LVS_EX_GRIDLINES, LVS_EX_SUBITEMIMAGES, LVS_REPORT, LVS_SHOWSELALWAYS,
+    LVS_SINGLESEL, NMLISTVIEW, NMHDR, NMTREEVIEWW, NM_DBLCLK, NM_RCLICK, TVE_EXPAND,
+    TVGN_CARET, TVM_EXPAND, TVM_SELECTITEM, TVM_SETIMAGELIST, TVM_SETITEMHEIGHT, TVN_SELCHANGEDW,
+    TVSIL_NORMAL, TVS_HASBUTTONS, TVS_HASLINES, TVS_LINESATROOT, TVS_SHOWSELALWAYS, WC_LISTVIEWW,
+    WC_TREEVIEWW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateMenu, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyMenu, DrawIconEx, GetClientRect, GetCursorPos, LoadCursorW, MessageBoxW, MoveWindow,
     PostQuitMessage, RegisterClassExW, SendMessageW, SetMenu, SetTimer, ShowWindow,
-    TrackPopupMenu, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, DI_NORMAL,
+    TrackPopupMenu, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, DI_NORMAL,
     ICON_BIG, ICON_SMALL, IDC_ARROW, MB_ICONINFORMATION, MB_OK,
     MF_POPUP, MF_SEPARATOR, MF_STRING, MINMAXINFO, SW_HIDE, SW_SHOW, TPM_LEFTALIGN,
     TPM_RIGHTBUTTON, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO,
     WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NOTIFY, WM_PAINT, WM_SETICON, WM_SIZE,
-    WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -126,7 +127,7 @@ fn tb_rect(idx: usize) -> RECT {
         left: x,
         top: 3,
         right: x + TB_BTNS[idx].width,
-        bottom: 69,
+        bottom: 71,
     }
 }
 
@@ -172,8 +173,24 @@ pub fn create_main_window() -> HWND {
     let hinst = get_hinstance();
     let cls_main = to_wide("VelocityMainWnd");
     let cls_tb = to_wide("VelocityToolbar");
+    let cls_x = to_wide("VelocityFlatClose");
 
     unsafe {
+        RegisterClassExW(&WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(flat_close_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: null_mut(),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: cls_x.as_ptr(),
+            hIconSm: null_mut(),
+        });
+
         let wc_tb = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
@@ -251,75 +268,76 @@ pub fn create_main_window() -> HWND {
             0,
             0,
             950,
-            72,
+            74,
             hwnd,
             IDC_TOOLBAR as _,
             hinst,
             null_mut(),
         );
 
-        // Categories header label + close button
+        // Categories header label + borderless flat 'x' close button matching IDM 6.43!
         let cat_lbl = create_child(
             0,
             "STATIC",
             "Categories",
             WS_CHILD | WS_VISIBLE,
             8,
-            78,
+            80,
             120,
-            18,
+            17,
             hwnd,
             0,
             font_ui,
         );
-        let cat_close = create_child(
+        let cat_close = CreateWindowExW(
             0,
-            "BUTTON",
-            "×",
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32,
-            148,
-            76,
-            18,
-            18,
+            cls_x.as_ptr(),
+            null(),
+            WS_CHILD | WS_VISIBLE,
+            142,
+            79,
+            16,
+            16,
             hwnd,
-            IDC_CAT_CLOSE,
-            font_ui,
+            IDC_CAT_CLOSE as _,
+            hinst,
+            null_mut(),
         );
 
-        // Native Win32 SysTreeView32 with dotted connector lines & ClearType Segoe UI!
+        // Native Win32 SysTreeView32 with classic soft sunken border & compact item height!
         let tree_cls = String::from_utf16_lossy(&slice_from_cstr(WC_TREEVIEWW));
         let tree = create_child(
-            0,
+            WS_EX_CLIENTEDGE,
             &tree_cls,
             "",
             WS_CHILD
                 | WS_VISIBLE
-                | WS_BORDER
                 | TVS_HASBUTTONS
                 | TVS_HASLINES
                 | TVS_LINESATROOT
                 | TVS_SHOWSELALWAYS,
             6,
-            98,
-            162,
+            100,
+            154,
             340,
             hwnd,
             IDC_TREE,
             font_ui,
         );
         SendMessageW(tree, TVM_SETIMAGELIST, TVSIL_NORMAL as usize, tree_iml as isize);
+        SendMessageW(tree, TVM_SETITEMHEIGHT, 17, 0);
         populate_tree(tree);
 
-        // Native Win32 SysListView32 (8 IDM columns + ClearType + Bengali shaping!)
+        // Native Win32 SysListView32 (classic soft sunken border + 8 IDM columns!)
         let lv_cls = String::from_utf16_lossy(&slice_from_cstr(WC_LISTVIEWW));
         let lv = create_child(
-            0,
+            WS_EX_CLIENTEDGE,
             &lv_cls,
             "",
-            WS_CHILD | WS_VISIBLE | WS_BORDER | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
-            174,
-            78,
-            750,
+            WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+            166,
+            80,
+            760,
             360,
             hwnd,
             IDC_LIST,
@@ -329,14 +347,14 @@ pub fn create_main_window() -> HWND {
         SendMessageW(lv, LVM_SETEXTENDEDLISTVIEWSTYLE, ex_style as usize, ex_style as isize);
         SendMessageW(lv, LVM_SETIMAGELIST, LVSIL_SMALL as usize, file_iml as isize);
 
-        lv_add_col(lv, 0, "File Name", 240);
-        lv_add_col(lv, 1, "Q", 28);
-        lv_add_col(lv, 2, "Size", 76);
-        lv_add_col(lv, 3, "Status", 76);
-        lv_add_col(lv, 4, "Time left", 86);
-        lv_add_col(lv, 5, "Transfer rate", 94);
-        lv_add_col(lv, 6, "Last Try...", 88);
-        lv_add_col(lv, 7, "Description", 120);
+        lv_add_col(lv, 0, "File Name", 215);
+        lv_add_col(lv, 1, "Q", 24);
+        lv_add_col(lv, 2, "Size", 72);
+        lv_add_col(lv, 3, "Status", 70);
+        lv_add_col(lv, 4, "Time left", 78);
+        lv_add_col(lv, 5, "Transfer rate", 88);
+        lv_add_col(lv, 6, "Last Try...", 84);
+        lv_add_col(lv, 7, "Description", 125);
 
         APP.with(|cell| {
             let mut opt = cell.borrow_mut();
@@ -455,7 +473,7 @@ pub fn layout_main_children(hwnd: HWND) {
         GetClientRect(hwnd, &mut rc);
         let cw = rc.right - rc.left;
         let ch = rc.bottom - rc.top;
-        let tb_h = 72;
+        let tb_h = 74;
 
         let (tb, cat_lbl, cat_close, tree, lv, show_cat) = APP.with(|cell| {
             let opt = cell.borrow();
@@ -472,29 +490,64 @@ pub fn layout_main_children(hwnd: HWND) {
 
         MoveWindow(tb, 0, 0, cw, tb_h, 1);
 
-        if show_cat {
-            // FIX #1: Wider Categories panel (162px) so "Grabber projects" has comfortable breathing room!
-            let cat_w = 162;
+        let lv_w = if show_cat {
+            let cat_w = 154;
             ShowWindow(cat_lbl, SW_SHOW);
             ShowWindow(cat_close, SW_SHOW);
             ShowWindow(tree, SW_SHOW);
-            MoveWindow(cat_lbl, 8, tb_h + 7, cat_w - 26, 17, 1);
-            MoveWindow(cat_close, 6 + cat_w - 18, tb_h + 5, 18, 18, 1);
-            MoveWindow(tree, 6, tb_h + 26, cat_w, (ch - tb_h - 32).max(40), 1);
-            MoveWindow(
-                lv,
-                6 + cat_w + 6,
-                tb_h + 6,
-                (cw - cat_w - 18).max(80),
-                (ch - tb_h - 12).max(40),
-                1,
-            );
+            MoveWindow(cat_lbl, 8, tb_h + 7, cat_w - 24, 17, 1);
+            MoveWindow(cat_close, 6 + cat_w - 17, tb_h + 6, 16, 16, 1);
+            MoveWindow(tree, 6, tb_h + 25, cat_w, (ch - tb_h - 31).max(40), 1);
+            let lw = (cw - cat_w - 18).max(80);
+            MoveWindow(lv, 6 + cat_w + 6, tb_h + 6, lw, (ch - tb_h - 12).max(40), 1);
+            lw
         } else {
             ShowWindow(cat_lbl, SW_HIDE);
             ShowWindow(cat_close, SW_HIDE);
             ShowWindow(tree, SW_HIDE);
-            MoveWindow(lv, 6, tb_h + 6, (cw - 12).max(80), (ch - tb_h - 12).max(40), 1);
+            let lw = (cw - 12).max(80);
+            MoveWindow(lv, 6, tb_h + 6, lw, (ch - tb_h - 12).max(40), 1);
+            lw
+        };
+
+        // Auto-fit Description column so it NEVER clips or spawns a stray horizontal scrollbar!
+        let desc_w = (lv_w - 639).max(115);
+        SendMessageW(lv, LVM_SETCOLUMNWIDTH, 7, desc_w as isize);
+    }
+}
+
+unsafe extern "system" fn flat_close_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut rc: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut rc);
+            fill_solid(hdc, &rc, rgb(240, 240, 240));
+            let cx = (rc.right - rc.left) / 2;
+            let cy = (rc.bottom - rc.top) / 2;
+            let col = rgb(24, 24, 24);
+            for i in -3..=3 {
+                fill_solid(hdc, &RECT { left: cx + i, top: cy + i, right: cx + i + 2, bottom: cy + i + 1 }, col);
+                fill_solid(hdc, &RECT { left: cx + i, top: cy - i, right: cx + i + 2, bottom: cy - i + 1 }, col);
+            }
+            EndPaint(hwnd, &ps);
+            0
         }
+        WM_LBUTTONDOWN => {
+            let main_hwnd = APP.with(|c| c.borrow().as_ref().map(|a| a.main_hwnd).unwrap_or(null_mut()));
+            if !main_hwnd.is_null() {
+                dispatch_command(main_hwnd, IDC_CAT_CLOSE);
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
 
@@ -576,15 +629,15 @@ unsafe extern "system" fn toolbar_proc(
             let mem_bm = CreateCompatibleBitmap(hdc, w.max(1), h.max(1));
             let old_bm = SelectObject(mem_dc, mem_bm);
 
-            let bg = CreateSolidBrush(rgb(245, 246, 247));
+            let bg = CreateSolidBrush(rgb(240, 240, 240));
             FillRect(mem_dc, &rc, bg);
             DeleteObject(bg);
 
-            // Crisp 1px top & bottom dividers
+            // Crisp 1px top & bottom dividers matching IDM 6.43
             let top_line = RECT { left: 0, top: 0, right: w, bottom: 1 };
-            fill_solid(mem_dc, &top_line, rgb(224, 224, 224));
+            fill_solid(mem_dc, &top_line, rgb(220, 220, 220));
             let bot_line = RECT { left: 0, top: h - 1, right: w, bottom: h };
-            fill_solid(mem_dc, &bot_line, rgb(210, 210, 210));
+            fill_solid(mem_dc, &bot_line, rgb(189, 189, 189));
 
             APP.with(|cell| {
                 let opt = cell.borrow();
@@ -617,10 +670,10 @@ unsafe extern "system" fn toolbar_proc(
                     }
 
                     let shift_x = if spec.has_dropdown { -4 } else { 0 };
-                    let ix = br.left + (br.right - br.left - 32) / 2 + shift_x;
-                    let iy = br.top + 6;
+                    let ix = br.left + (br.right - br.left - 36) / 2 + shift_x;
+                    let iy = br.top + 5;
                     let hicon = app.icons.toolbar(spec.icon, en);
-                    DrawIconEx(mem_dc, ix, iy, hicon, 32, 32, 0, null_mut(), DI_NORMAL);
+                    DrawIconEx(mem_dc, ix, iy, hicon, 36, 36, 0, null_mut(), DI_NORMAL);
 
                     // True hardware Windows ClearType label!
                     SetTextColor(
@@ -629,9 +682,9 @@ unsafe extern "system" fn toolbar_proc(
                     );
                     let mut tr = RECT {
                         left: br.left,
-                        top: br.bottom - 20,
+                        top: br.bottom - 19,
                         right: br.right + if spec.has_dropdown { -8 } else { 0 },
-                        bottom: br.bottom - 3,
+                        bottom: br.bottom - 2,
                     };
                     let txt = to_wide(spec.label);
                     DrawTextW(
