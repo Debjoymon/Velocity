@@ -11,15 +11,22 @@ use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{CreateSolidBrush, SetBkColor, SetTextColor, HDC};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, EnableWindow, LoadCursorW, RegisterClassExW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, LoadCursorW, RegisterClassExW,
     SendMessageW, SetWindowPos, ShowWindow, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX,
-    BS_DEFPUSHBUTTON, BS_GROUPBOX, BS_PUSHBUTTON, BST_CHECKED, BST_UNCHECKED, CB_ADDSTRING,
+    BS_DEFPUSHBUTTON, BS_GROUPBOX, BS_PUSHBUTTON, CB_ADDSTRING,
     CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST, ES_AUTOHSCROLL, ES_MULTILINE,
-    ES_READONLY, ICON_SMALL, IDC_ARROW, SS_CENTER, SS_ICON, SS_RIGHT, STM_SETICON, SWP_NOMOVE,
+    ES_READONLY, ICON_SMALL, IDC_ARROW, STM_SETICON, SWP_NOMOVE,
     SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_SETICON,
     WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
 };
+
+const BST_UNCHECKED: u32 = 0;
+const BST_CHECKED: u32 = 1;
+const SS_CENTER: u32 = 0x01;
+const SS_RIGHT: u32 = 0x02;
+const SS_ICON: u32 = 0x03;
 
 const IDC_DI_CAT: usize = 4001;
 const IDC_DI_BROWSE: usize = 4002;

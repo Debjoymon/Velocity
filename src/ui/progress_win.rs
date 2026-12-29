@@ -21,15 +21,20 @@ use windows_sys::Win32::UI::Controls::{
     PROGRESS_CLASSW, TCIF_TEXT, TCITEMW, TCM_GETCURSEL, TCM_INSERTITEMW, TCN_SELCHANGE,
     WC_LISTVIEWW, WC_TABCONTROLW,
 };
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, EnableWindow, GetClientRect, GetWindowLongPtrW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongPtrW,
     LoadCursorW, RegisterClassExW, SendMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_PUSHBUTTON, BST_CHECKED, BST_UNCHECKED,
+    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_PUSHBUTTON,
     CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST, EN_CHANGE, ES_AUTOHSCROLL,
-    GWLP_USERDATA, ICON_SMALL, IDC_ARROW, SS_CENTER, SWP_NOMOVE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
+    GWLP_USERDATA, ICON_SMALL, IDC_ARROW, SWP_NOMOVE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
     WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_NOTIFY, WM_PAINT, WM_SETICON,
     WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_SYSMENU, WS_VISIBLE,
 };
+
+const BST_UNCHECKED: u32 = 0;
+const BST_CHECKED: u32 = 1;
+const SS_CENTER: u32 = 0x01;
 
 const IDC_PW_TAB: usize = 3001;
 const IDC_PW_DETAILS: usize = 3002;
@@ -410,10 +415,12 @@ pub fn refresh_progress_window(id: Uuid) {
             _ => format_size_3dec(downloaded),
         };
         set_window_text(dl_lbl, &dl_txt);
-        set_window_text(
-            rate_lbl,
-            if status.is_active() { &format_rate(rate) } else { "" },
-        );
+        let rate_txt = if status.is_active() {
+            format_rate(rate)
+        } else {
+            String::new()
+        };
+        set_window_text(rate_lbl, &rate_txt);
         set_window_text(
             eta_lbl,
             &if status.is_active() { eta.map(format_eta).unwrap_or_default() } else { String::new() },

@@ -19,9 +19,10 @@ use std::ptr::{null, null_mut};
 use uuid::Uuid;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC,
-    DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect, SelectObject, SetBkMode,
-    SetTextColor, DT_CENTER, DT_SINGLELINE, DT_VCENTER, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+    BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC,
+    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect,
+    SelectObject, SetBkMode, SetTextColor, DT_CENTER, DT_SINGLELINE, DT_VCENTER, PAINTSTRUCT,
+    SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::UI::Controls::{
     HTREEITEM, LVN_COLUMNCLICK, LVN_ITEMCHANGED, LVM_DELETEALLITEMS, LVM_SETEXTENDEDLISTVIEWSTYLE,
@@ -33,17 +34,19 @@ use windows_sys::Win32::UI::Controls::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, ClientToScreen, CreateMenu, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    AppendMenuW, CreateMenu, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyMenu, DrawIconEx, GetClientRect, GetCursorPos, LoadCursorW, MessageBoxW, MoveWindow,
     PostQuitMessage, RegisterClassExW, SendMessageW, SetMenu, SetTimer, ShowWindow,
     TrackPopupMenu, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, DI_NORMAL,
     ICON_BIG, ICON_SMALL, IDC_ARROW, MB_ICONINFORMATION, MB_OK,
     MF_POPUP, MF_SEPARATOR, MF_STRING, MINMAXINFO, SW_HIDE, SW_SHOW, TPM_LEFTALIGN,
     TPM_RIGHTBUTTON, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_LBUTTONDOWN, WM_MOUSELEAVE, WM_MOUSEMOVE, WM_NOTIFY, WM_PAINT, WM_SETICON, WM_SIZE,
+    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NOTIFY, WM_PAINT, WM_SETICON, WM_SIZE,
     WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
     WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
+
+const WM_MOUSELEAVE: u32 = 0x02A3;
 
 #[inline]
 fn get_x_lparam(lp: LPARAM) -> i32 {
@@ -362,7 +365,7 @@ unsafe fn slice_from_cstr(ptr: *const u16) -> Vec<u16> {
 }
 
 unsafe fn populate_tree(tree: HWND) {
-    let root: HTREEITEM = null_mut();
+    let root: HTREEITEM = 0;
     let h_all = tv_insert(tree, root, "All Downloads", TV_ICON_FOLDER, 0);
     tv_insert(tree, h_all, "Compressed", TV_ICON_COMPRESSED, 1);
     tv_insert(tree, h_all, "Documents", TV_ICON_DOCUMENTS, 2);
