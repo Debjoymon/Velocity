@@ -230,6 +230,7 @@ pub struct GeneralSettings {
     pub ctx_menu_download_all: bool,
     pub panel_enabled: bool,
     pub panel_min_kb: u32,
+    pub hide_ext_setup_on_startup: bool,
 }
 
 impl Default for GeneralSettings {
@@ -254,6 +255,7 @@ impl Default for GeneralSettings {
             ctx_menu_download_all: true,
             panel_enabled: true,
             panel_min_kb: 100,
+            hide_ext_setup_on_startup: false,
         }
     }
 }

@@ -1,7 +1,12 @@
 use crate::model::{format_eta, format_rate, format_size, DownloadStatus};
-use crate::storage::{open_file, open_folder, play_wav_sound, run_virus_scanner};
+use crate::storage::{
+    is_extension_installed_in_browser, open_file, open_folder, play_wav_sound, run_virus_scanner,
+};
 use crate::ui::download_info_win::{open_download_info_window, update_download_info_probe};
-use crate::ui::extra_wins::{open_add_url_window, open_complete_window, open_scheduler_window};
+use crate::ui::extra_wins::{
+    open_add_url_window, open_batch_links_window, open_complete_window,
+    open_extension_setup_window, open_scheduler_window,
+};
 use crate::ui::options_win::open_options_window;
 use crate::ui::progress_win::{open_progress_window, refresh_progress_window};
 use crate::ui::raster::win32::{
@@ -63,6 +68,7 @@ fn get_y_lparam(lp: LPARAM) -> i32 {
 const ID_FILE_ADD_URL: usize = 1001;
 const ID_FILE_EXPORT: usize = 1002;
 const ID_FILE_EXIT: usize = 1003;
+const ID_FILE_INSTALL_EXT: usize = 1004;
 const ID_ITEM_RESUME: usize = 1010;
 const ID_ITEM_STOP: usize = 1011;
 const ID_ITEM_REMOVE: usize = 1012;
@@ -370,6 +376,25 @@ pub fn create_main_window() -> HWND {
         refresh_main_list();
         SetTimer(hwnd, TIMER_TICK, 80, None);
         ShowWindow(hwnd, SW_SHOW);
+
+        let show_ext_prompt = APP.with(|c| {
+            c.borrow()
+                .as_ref()
+                .map(|a| !a.settings.general.hide_ext_setup_on_startup)
+                .unwrap_or(false)
+        });
+        if show_ext_prompt
+            && !is_extension_installed_in_browser("chrome")
+            && !is_extension_installed_in_browser("edge")
+        {
+            windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                hwnd,
+                WM_COMMAND,
+                ID_FILE_INSTALL_EXT,
+                0,
+            );
+        }
+
         hwnd
     }
 }
@@ -420,6 +445,7 @@ unsafe fn build_main_menu() -> windows_sys::Win32::UI::WindowsAndMessaging::HMEN
 
     let m_tasks = CreatePopupMenu();
     AppendMenuW(m_tasks, MF_STRING, ID_FILE_ADD_URL, to_wide("Add new download...").as_ptr());
+    AppendMenuW(m_tasks, MF_STRING, ID_FILE_INSTALL_EXT, to_wide("Install Browser Extension (Chrome / Edge)...").as_ptr());
     AppendMenuW(m_tasks, MF_STRING, ID_FILE_EXPORT, to_wide("Export download list...").as_ptr());
     AppendMenuW(m_tasks, MF_SEPARATOR, 0, null());
     AppendMenuW(m_tasks, MF_STRING, ID_FILE_EXIT, to_wide("Exit").as_ptr());
@@ -456,6 +482,8 @@ unsafe fn build_main_menu() -> windows_sys::Win32::UI::WindowsAndMessaging::HMEN
     AppendMenuW(menubar, MF_POPUP, m_view as usize, to_wide("View").as_ptr());
 
     let m_help = CreatePopupMenu();
+    AppendMenuW(m_help, MF_STRING, ID_FILE_INSTALL_EXT, to_wide("Install Browser Extension...").as_ptr());
+    AppendMenuW(m_help, MF_SEPARATOR, 0, null());
     AppendMenuW(m_help, MF_STRING, ID_HELP_ABOUT, to_wide("About Velocity...").as_ptr());
     AppendMenuW(m_help, MF_STRING, ID_HELP_TELL_FRIEND, to_wide("Tell a Friend...").as_ptr());
     AppendMenuW(menubar, MF_POPUP, m_help as usize, to_wide("Help").as_ptr());
@@ -810,6 +838,7 @@ fn dispatch_command(hwnd: HWND, cmd_id: usize) {
     unsafe {
         match cmd_id {
             ID_FILE_ADD_URL => open_add_url_window(hwnd),
+            ID_FILE_INSTALL_EXT => open_extension_setup_window(hwnd),
             ID_FILE_EXPORT => {
                 if let Some(path) = rfd::FileDialog::new()
                     .set_file_name("velocity_urls.txt")
@@ -1201,13 +1230,17 @@ unsafe extern "system" fn main_wnd_proc(
             0
         }
         WM_TIMER if wparam == TIMER_TICK => {
-            let (captures, probes, completed, changed) = APP.with(|cell| {
+            let (captures, batch_reqs, probes, completed, changed) = APP.with(|cell| {
                 let mut opt = cell.borrow_mut();
                 let Some(app) = opt.as_mut() else {
-                    return (vec![], vec![], vec![], false);
+                    return (vec![], vec![], vec![], vec![], false);
                 };
                 app.poll_snapshots()
             });
+
+            for breq in batch_reqs {
+                open_batch_links_window(hwnd, breq);
+            }
 
             for req in captures {
                 let show_dlg = APP.with(|c| {

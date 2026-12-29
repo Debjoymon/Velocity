@@ -1,23 +1,35 @@
-use crate::model::format_size;
-use crate::storage::{open_file, open_folder};
-use crate::ui::download_info_win::open_download_info_window;
-use crate::ui::raster::file_icon_kind_for;
-use crate::ui::state::{SchedulerWinState, APP};
-use crate::ui::win32_util::{
-    create_child, get_hinstance, get_window_text, rgb, set_window_text, to_wide,
+use crate::bridge::BatchCaptureRequest;
+use crate::model::{detect_category, format_size};
+use crate::storage::{
+    extension_dir, is_extension_installed_in_browser, open_browser_extensions_page, open_file,
+    open_folder, sync_embedded_extension,
 };
+use crate::ui::download_info_win::open_download_info_window;
+use crate::ui::main_win::refresh_main_list;
+use crate::ui::progress_win::open_progress_window;
+use crate::ui::raster::file_icon_kind_for;
+use crate::ui::state::{BatchWinState, SchedulerWinState, APP, BG_BRUSH};
+use crate::ui::win32_util::{
+    create_child, get_hinstance, get_window_text, lv_add_col, lv_insert_row, lv_set_subitem, rgb,
+    set_window_text, to_wide,
+};
+use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use uuid::Uuid;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{CreateSolidBrush, SetBkColor, SetTextColor, HDC};
+use windows_sys::Win32::UI::Controls::{
+    LVITEMW, LVM_GETITEMSTATE, LVM_SETITEMSTATE, LVM_SETEXTENDEDLISTVIEWSTYLE, LVS_EX_CHECKBOXES,
+    LVS_EX_FULLROWSELECT, LVS_EX_GRIDLINES, LVS_REPORT, LVS_SINGLESEL, WC_LISTVIEWW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, LoadCursorW,
-    RegisterClassExW, SendMessageW, SetWindowLongPtrW, ShowWindow, BM_GETCHECK, BM_SETCHECK,
-    BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_GROUPBOX, BS_PUSHBUTTON,
-    CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST, ES_AUTOHSCROLL, ES_PASSWORD,
-    GWLP_USERDATA, ICON_SMALL, IDC_ARROW, STM_SETICON, SW_SHOW, WM_CLOSE, WM_COMMAND,
-    WM_CTLCOLORSTATIC, WM_SETICON, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_SYSMENU,
-    WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetDlgItem, GetWindowLongPtrW, LoadCursorW,
+    MessageBoxW, RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
+    ShowWindow, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_GROUPBOX,
+    BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST, ES_AUTOHSCROLL,
+    ES_PASSWORD, ES_READONLY, GWLP_USERDATA, ICON_SMALL, IDC_ARROW, MB_ICONINFORMATION, MB_OK,
+    STM_SETICON, SW_SHOW, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_SETICON, WNDCLASSEXW,
+    WS_BORDER, WS_CAPTION, WS_CHILD, WS_SYSMENU, WS_VISIBLE,
 };
 
 const BST_UNCHECKED: u32 = 0;
@@ -541,6 +553,536 @@ unsafe extern "system" fn scheduler_proc(
             APP.with(|c| {
                 if let Some(a) = c.borrow_mut().as_mut() {
                     a.scheduler_win = None;
+                }
+            });
+            DestroyWindow(hwnd);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe fn cstr_to_string(ptr: *const u16) -> String {
+    let mut len = 0;
+    while *ptr.add(len) != 0 {
+        len += 1;
+    }
+    String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+}
+
+unsafe fn set_lv_checked(lv: HWND, row: usize, checked: bool) {
+    let mut item: LVITEMW = std::mem::zeroed();
+    item.state = if checked { 2u32 << 12 } else { 1u32 << 12 };
+    item.stateMask = 0xF000;
+    SendMessageW(lv, LVM_SETITEMSTATE, row, &item as *const _ as isize);
+}
+
+unsafe fn is_lv_checked(lv: HWND, row: usize) -> bool {
+    let st = SendMessageW(lv, LVM_GETITEMSTATE, row, 0xF000);
+    ((st >> 12) & 0xF) == 2
+}
+
+// ---------- Browser Extension Setup Helper (Chrome & Edge) ----------
+const IDC_EXT_PATH: usize = 5301;
+const IDC_EXT_COPY: usize = 5302;
+const IDC_EXT_OPEN_DIR: usize = 5303;
+const IDC_EXT_CHROME: usize = 5304;
+const IDC_EXT_EDGE: usize = 5305;
+const IDC_EXT_HIDE: usize = 5306;
+const IDC_EXT_CLOSE: usize = 5307;
+
+pub fn open_extension_setup_window(owner: HWND) {
+    let existing = APP.with(|c| c.borrow().as_ref().map(|a| a.ext_setup_hwnd).unwrap_or(null_mut()));
+    if !existing.is_null() {
+        unsafe {
+            ShowWindow(existing, SW_SHOW);
+            SetForegroundWindow(existing);
+        }
+        return;
+    }
+
+    let ext_path = sync_embedded_extension()
+        .unwrap_or_else(|_| extension_dir())
+        .to_string_lossy()
+        .to_string();
+    let chrome_ok = is_extension_installed_in_browser("chrome");
+    let edge_ok = is_extension_installed_in_browser("edge");
+
+    let hinst = get_hinstance();
+    let cls = to_wide("VelocityExtSetupWnd");
+    unsafe {
+        RegisterClassExW(&WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(ext_setup_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: null_mut(),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: CreateSolidBrush(rgb(240, 240, 240)),
+            lpszMenuName: null(),
+            lpszClassName: cls.as_ptr(),
+            hIconSm: null_mut(),
+        });
+
+        let (font, font_bold, icon_sm, hide_startup) = APP.with(|c| {
+            let opt = c.borrow();
+            let a = opt.as_ref().unwrap();
+            (
+                a.font_ui,
+                a.font_bold,
+                a.icons.app_icon_small,
+                a.settings.general.hide_ext_setup_on_startup,
+            )
+        });
+
+        let hwnd = CreateWindowExW(
+            0,
+            cls.as_ptr(),
+            to_wide("Install Velocity Browser Extension (Chrome & Edge)").as_ptr(),
+            WS_CAPTION | WS_SYSMENU,
+            240,
+            160,
+            548,
+            344,
+            owner,
+            null_mut(),
+            hinst,
+            null_mut(),
+        );
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, icon_sm as isize);
+
+        create_child(
+            0,
+            "STATIC",
+            "Browser Integration Setup (Chrome & Microsoft Edge)",
+            WS_CHILD | WS_VISIBLE,
+            16,
+            14,
+            500,
+            20,
+            hwnd,
+            0,
+            font_bold,
+        );
+
+        let chrome_txt = if chrome_ok {
+            "Google Chrome:   Installed"
+        } else {
+            "Google Chrome:   Not installed yet"
+        };
+        let edge_txt = if edge_ok {
+            "Microsoft Edge:  Installed"
+        } else {
+            "Microsoft Edge:  Not installed yet"
+        };
+        create_child(0, "BUTTON", "Status", WS_CHILD | WS_VISIBLE | BS_GROUPBOX as u32, 16, 40, 500, 62, hwnd, 0, font);
+        create_child(0, "STATIC", chrome_txt, WS_CHILD | WS_VISIBLE, 30, 60, 220, 18, hwnd, 0, font);
+        create_child(0, "STATIC", edge_txt, WS_CHILD | WS_VISIBLE, 270, 60, 220, 18, hwnd, 0, font);
+        create_child(
+            0,
+            "STATIC",
+            "Features: Cookies + Referer + UA capture, Right-click menus, Floating video panel",
+            WS_CHILD | WS_VISIBLE,
+            30,
+            80,
+            470,
+            16,
+            hwnd,
+            0,
+            font,
+        );
+
+        create_child(
+            0,
+            "STATIC",
+            "Extension folder (auto-extracted by Velocity):",
+            WS_CHILD | WS_VISIBLE,
+            16,
+            112,
+            320,
+            16,
+            hwnd,
+            0,
+            font,
+        );
+        create_child(
+            0,
+            "EDIT",
+            &ext_path,
+            WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL as u32 | ES_READONLY as u32,
+            16,
+            132,
+            336,
+            22,
+            hwnd,
+            IDC_EXT_PATH,
+            font,
+        );
+        create_child(0, "BUTTON", "Copy Path", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 358, 131, 76, 24, hwnd, IDC_EXT_COPY, font);
+        create_child(0, "BUTTON", "Open Folder", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 438, 131, 78, 24, hwnd, IDC_EXT_OPEN_DIR, font);
+
+        create_child(0, "BUTTON", "Quick 1-Time Setup", WS_CHILD | WS_VISIBLE | BS_GROUPBOX as u32, 16, 164, 500, 74, hwnd, 0, font);
+        create_child(
+            0,
+            "STATIC",
+            "1. Click \"Open Chrome Extensions\" or \"Open Edge Extensions\" below (path is auto-copied).\r\n2. Turn ON \"Developer mode\" (top-right in Chrome, left sidebar in Edge).\r\n3. Click \"Load unpacked\", press Ctrl+V, and select the Velocity extension folder.",
+            WS_CHILD | WS_VISIBLE,
+            28,
+            182,
+            478,
+            48,
+            hwnd,
+            0,
+            font,
+        );
+
+        create_child(
+            0,
+            "BUTTON",
+            "Open Chrome Extensions",
+            WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON as u32,
+            16,
+            248,
+            174,
+            28,
+            hwnd,
+            IDC_EXT_CHROME,
+            font,
+        );
+        create_child(
+            0,
+            "BUTTON",
+            "Open Edge Extensions",
+            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32,
+            198,
+            248,
+            170,
+            28,
+            hwnd,
+            IDC_EXT_EDGE,
+            font,
+        );
+        create_child(
+            0,
+            "BUTTON",
+            "Close",
+            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32,
+            430,
+            248,
+            86,
+            28,
+            hwnd,
+            IDC_EXT_CLOSE,
+            font,
+        );
+
+        let hide_chk = create_child(
+            0,
+            "BUTTON",
+            "Don't show this dialog automatically on startup",
+            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX as u32,
+            16,
+            284,
+            360,
+            18,
+            hwnd,
+            IDC_EXT_HIDE,
+            font,
+        );
+        SendMessageW(
+            hide_chk,
+            BM_SETCHECK,
+            if hide_startup { BST_CHECKED } else { BST_UNCHECKED } as usize,
+            0,
+        );
+
+        APP.with(|c| {
+            if let Some(a) = c.borrow_mut().as_mut() {
+                a.ext_setup_hwnd = hwnd;
+            }
+        });
+        ShowWindow(hwnd, SW_SHOW);
+    }
+}
+
+unsafe extern "system" fn ext_setup_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_CTLCOLORSTATIC => {
+            let hdc = wparam as HDC;
+            SetBkColor(hdc, rgb(240, 240, 240));
+            SetTextColor(hdc, rgb(20, 20, 20));
+            BG_BRUSH.with(|b| b.get() as LRESULT)
+        }
+        WM_COMMAND => {
+            match wparam & 0xFFFF {
+                IDC_EXT_COPY => {
+                    let path_hwnd = GetDlgItem(hwnd, IDC_EXT_PATH as i32);
+                    let path_str = get_window_text(path_hwnd);
+                    if let Ok(mut cb) = arboard::Clipboard::new() {
+                        let _ = cb.set_text(path_str);
+                    }
+                    MessageBoxW(
+                        hwnd,
+                        to_wide("Extension folder path copied to clipboard!\nPaste it (Ctrl+V) in the 'Load unpacked' dialog.").as_ptr(),
+                        to_wide("Velocity Extension").as_ptr(),
+                        MB_OK | MB_ICONINFORMATION,
+                    );
+                }
+                IDC_EXT_OPEN_DIR => {
+                    let dir = sync_embedded_extension().unwrap_or_else(|_| extension_dir());
+                    let _ = open::that(dir);
+                }
+                IDC_EXT_CHROME => {
+                    let _ = open_browser_extensions_page("chrome");
+                }
+                IDC_EXT_EDGE => {
+                    let _ = open_browser_extensions_page("edge");
+                }
+                IDC_EXT_HIDE => {
+                    let chk_hwnd = GetDlgItem(hwnd, IDC_EXT_HIDE as i32);
+                    let hide = SendMessageW(chk_hwnd, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
+                    APP.with(|c| {
+                        if let Some(a) = c.borrow_mut().as_mut() {
+                            a.settings.general.hide_ext_setup_on_startup = hide;
+                            a.sync_settings();
+                        }
+                    });
+                }
+                IDC_EXT_CLOSE => {
+                    SendMessageW(hwnd, WM_CLOSE, 0, 0);
+                }
+                _ => {}
+            }
+            0
+        }
+        WM_CLOSE => {
+            APP.with(|c| {
+                if let Some(a) = c.borrow_mut().as_mut() {
+                    a.ext_setup_hwnd = null_mut();
+                }
+            });
+            DestroyWindow(hwnd);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+// ---------- Batch Download Links Window ("Download all links with Velocity") ----------
+const IDC_BT_ALL: usize = 5401;
+const IDC_BT_NONE: usize = 5402;
+const IDC_BT_START: usize = 5403;
+const IDC_BT_CANCEL: usize = 5404;
+
+pub fn open_batch_links_window(owner: HWND, req: BatchCaptureRequest) {
+    let old_hwnd = APP.with(|c| c.borrow_mut().as_mut().and_then(|a| a.batch_win.take().map(|b| b.hwnd)));
+    if let Some(h) = old_hwnd {
+        unsafe { DestroyWindow(h) };
+    }
+
+    let hinst = get_hinstance();
+    let cls = to_wide("VelocityBatchWnd");
+    unsafe {
+        RegisterClassExW(&WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(batch_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: null_mut(),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: CreateSolidBrush(rgb(240, 240, 240)),
+            lpszMenuName: null(),
+            lpszClassName: cls.as_ptr(),
+            hIconSm: null_mut(),
+        });
+
+        let (font, icon_sm) = APP.with(|c| {
+            let opt = c.borrow();
+            let a = opt.as_ref().unwrap();
+            (a.font_ui, a.icons.app_icon_small)
+        });
+
+        let count = req.links.len();
+        let hwnd = CreateWindowExW(
+            0,
+            cls.as_ptr(),
+            to_wide("Download All Links with Velocity").as_ptr(),
+            WS_CAPTION | WS_SYSMENU,
+            210,
+            135,
+            636,
+            422,
+            owner,
+            null_mut(),
+            hinst,
+            null_mut(),
+        );
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, icon_sm as isize);
+
+        create_child(
+            0,
+            "STATIC",
+            &format!("Captured {count} link(s). Select the files you want to download with Velocity:"),
+            WS_CHILD | WS_VISIBLE,
+            14,
+            12,
+            590,
+            18,
+            hwnd,
+            0,
+            font,
+        );
+
+        let lv_cls = cstr_to_string(WC_LISTVIEWW);
+        let lv = create_child(
+            0,
+            &lv_cls,
+            "",
+            WS_CHILD | WS_VISIBLE | WS_BORDER | LVS_REPORT | LVS_SINGLESEL,
+            14,
+            34,
+            592,
+            298,
+            hwnd,
+            0,
+            font,
+        );
+        let ex_style = LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES;
+        SendMessageW(lv, LVM_SETEXTENDEDLISTVIEWSTYLE, ex_style as usize, ex_style as isize);
+        lv_add_col(lv, 0, "File / Link", 212);
+        lv_add_col(lv, 1, "URL", 356);
+
+        for (i, item) in req.links.iter().enumerate() {
+            let label = item
+                .text
+                .as_deref()
+                .filter(|t| !t.trim().is_empty())
+                .map(|t| t.to_string())
+                .unwrap_or_else(|| crate::engine::extract_filename(None, &item.url));
+            lv_insert_row(lv, i as i32, &label, -1);
+            lv_set_subitem(lv, i as i32, 1, &item.url, -2);
+            set_lv_checked(lv, i, true);
+        }
+
+        create_child(0, "BUTTON", "Check All", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 14, 344, 88, 26, hwnd, IDC_BT_ALL, font);
+        create_child(0, "BUTTON", "Uncheck All", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 110, 344, 94, 26, hwnd, IDC_BT_NONE, font);
+        create_child(
+            0,
+            "BUTTON",
+            "Download Selected",
+            WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON as u32,
+            382,
+            344,
+            136,
+            26,
+            hwnd,
+            IDC_BT_START,
+            font,
+        );
+        create_child(0, "BUTTON", "Cancel", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 526, 344, 80, 26, hwnd, IDC_BT_CANCEL, font);
+
+        APP.with(|c| {
+            if let Some(a) = c.borrow_mut().as_mut() {
+                a.batch_win = Some(BatchWinState { hwnd, lv, req });
+            }
+        });
+        ShowWindow(hwnd, SW_SHOW);
+    }
+}
+
+unsafe extern "system" fn batch_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_CTLCOLORSTATIC => {
+            let hdc = wparam as HDC;
+            SetBkColor(hdc, rgb(240, 240, 240));
+            SetTextColor(hdc, rgb(20, 20, 20));
+            BG_BRUSH.with(|b| b.get() as LRESULT)
+        }
+        WM_COMMAND => {
+            match wparam & 0xFFFF {
+                IDC_BT_ALL | IDC_BT_NONE => {
+                    let check = (wparam & 0xFFFF) == IDC_BT_ALL;
+                    APP.with(|c| {
+                        if let Some(bw) = c.borrow().as_ref().and_then(|a| a.batch_win.as_ref()) {
+                            for i in 0..bw.req.links.len() {
+                                set_lv_checked(bw.lv, i, check);
+                            }
+                        }
+                    });
+                }
+                IDC_BT_START => {
+                    let first_started = APP.with(|c| {
+                        let mut opt = c.borrow_mut();
+                        let a = opt.as_mut().unwrap();
+                        let bw = a.batch_win.take()?;
+                        let mut first_id: Option<Uuid> = None;
+                        let start_now = !a.settings.downloads.add_to_queue_only;
+                        for (i, link) in bw.req.links.into_iter().enumerate() {
+                            if !is_lv_checked(bw.lv, i) {
+                                continue;
+                            }
+                            let fname = crate::engine::extract_filename(None, &link.url);
+                            let cat = detect_category(&fname, &a.settings);
+                            let dir = a.settings.dir_for_category(&cat);
+                            let save_path: PathBuf = dir.join(&fname);
+                            let desc = link.text.unwrap_or_default();
+                            let item = a.create_download_item(
+                                link.url,
+                                None,
+                                fname,
+                                save_path,
+                                cat,
+                                desc,
+                                None,
+                                false,
+                                bw.req.referer.clone(),
+                                bw.req.user_agent.clone(),
+                                bw.req.cookies.clone(),
+                                None,
+                                None,
+                                start_now && first_id.is_none(),
+                            );
+                            if first_id.is_none() {
+                                first_id = Some(item.id);
+                            }
+                        }
+                        if start_now {
+                            a.active_queues.insert("Main Download Queue".into());
+                            a.pump_queues();
+                        }
+                        first_id.map(|id| (id, start_now))
+                    });
+                    DestroyWindow(hwnd);
+                    refresh_main_list();
+                    if let Some((id, true)) = first_started {
+                        open_progress_window(id);
+                    }
+                }
+                IDC_BT_CANCEL => {
+                    SendMessageW(hwnd, WM_CLOSE, 0, 0);
+                }
+                _ => {}
+            }
+            0
+        }
+        WM_CLOSE => {
+            APP.with(|c| {
+                if let Some(a) = c.borrow_mut().as_mut() {
+                    a.batch_win = None;
                 }
             });
             DestroyWindow(hwnd);

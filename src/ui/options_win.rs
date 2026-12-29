@@ -2,8 +2,12 @@ use crate::model::{
     DuplicateAction, ProxyMode, ServerException, SiteLogin, DEFAULT_CAPTURE_EXTENSIONS,
     DEFAULT_EXCLUDED_SITES,
 };
-use crate::storage::{list_windows_vpn_connections, play_wav_sound, read_windows_system_proxy};
+use crate::storage::{
+    list_windows_vpn_connections, play_wav_sound, read_windows_system_proxy,
+    sync_embedded_extension,
+};
 use crate::ui::download_info_win::prompt_single_text;
+use crate::ui::extra_wins::open_extension_setup_window;
 use crate::ui::state::{OptionsWinState, APP, TAB_BG_BRUSH};
 use crate::ui::win32_util::{
     create_child, get_hinstance, get_window_text, lv_add_col, lv_insert_row, lv_set_subitem, rgb,
@@ -831,12 +835,8 @@ unsafe extern "system" fn options_proc(
             match id {
                 // --- Tab 0: General ---
                 IDC_OP_GEN_RESTART => {
-                    MessageBoxW(
-                        hwnd,
-                        to_wide("Browser capture bridge restarted on http://127.0.0.1:17420").as_ptr(),
-                        to_wide("Velocity Integration").as_ptr(),
-                        MB_OK | MB_ICONINFORMATION,
-                    );
+                    let _ = sync_embedded_extension();
+                    open_extension_setup_window(hwnd);
                 }
                 IDC_OP_GEN_ADD_BR => {
                     if let Some(name) = prompt_single_text(hwnd, "Add Browser", "Browser executable or name:", "") {
@@ -873,7 +873,7 @@ unsafe extern "system" fn options_proc(
                 IDC_OP_GEN_CTX => {
                     MessageBoxW(
                         hwnd,
-                        to_wide("Browser context menu items enabled:\n• Download with Velocity\n• Download all links with Velocity\n\nLoad the 'browser-extension' folder in Chrome/Edge to activate.").as_ptr(),
+                        to_wide("Browser context menu items are active in Chrome & Edge:\n• Download with Velocity\n• Download all links with Velocity\n\nLive-synced via http://127.0.0.1:17420/config").as_ptr(),
                         to_wide("Browser Context Menu").as_ptr(),
                         MB_OK | MB_ICONINFORMATION,
                     );
@@ -882,11 +882,12 @@ unsafe extern "system" fn options_proc(
                     let cur = APP.with(|c| {
                         c.borrow().as_ref().unwrap().options_win.as_ref().unwrap().draft.general.panel_min_kb.to_string()
                     });
-                    if let Some(v) = prompt_single_text(hwnd, "Download Panels", "Minimum media size to show panel (KB):", &cur) {
+                    if let Some(v) = prompt_single_text(hwnd, "Download Panels", "Minimum media size in KB (0 = disable floating panel):", &cur) {
                         if let Ok(kb) = v.trim().parse::<u32>() {
                             APP.with(|c| {
                                 if let Some(ow) = c.borrow_mut().as_mut().unwrap().options_win.as_mut() {
-                                    ow.draft.general.panel_min_kb = kb;
+                                    ow.draft.general.panel_enabled = kb > 0;
+                                    ow.draft.general.panel_min_kb = if kb > 0 { kb } else { 100 };
                                 }
                             });
                         }

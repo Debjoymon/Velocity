@@ -22,6 +22,118 @@ pub fn downloads_path() -> PathBuf {
     data_dir().join("downloads.json")
 }
 
+pub fn extension_dir() -> PathBuf {
+    data_dir().join("browser-extension")
+}
+
+pub fn sync_embedded_extension() -> Result<PathBuf, String> {
+    let dir = extension_dir();
+    let icons_dir = dir.join("icons");
+    std::fs::create_dir_all(&icons_dir).map_err(|e| e.to_string())?;
+
+    let text_files: [(&str, &str); 6] = [
+        ("manifest.json", include_str!("../browser-extension/manifest.json")),
+        ("background.js", include_str!("../browser-extension/background.js")),
+        ("content.js", include_str!("../browser-extension/content.js")),
+        ("content.css", include_str!("../browser-extension/content.css")),
+        ("popup.html", include_str!("../browser-extension/popup.html")),
+        ("popup.js", include_str!("../browser-extension/popup.js")),
+    ];
+    for (name, content) in text_files {
+        std::fs::write(dir.join(name), content).map_err(|e| e.to_string())?;
+    }
+
+    let icon_files: [(&str, &[u8]); 3] = [
+        ("icon16.png", include_bytes!("../browser-extension/icons/icon16.png")),
+        ("icon48.png", include_bytes!("../browser-extension/icons/icon48.png")),
+        ("icon128.png", include_bytes!("../browser-extension/icons/icon128.png")),
+    ];
+    for (name, bytes) in icon_files {
+        std::fs::write(icons_dir.join(name), bytes).map_err(|e| e.to_string())?;
+    }
+
+    Ok(dir)
+}
+
+#[cfg(windows)]
+pub fn is_extension_installed_in_browser(browser: &str) -> bool {
+    let Ok(local) = std::env::var("LOCALAPPDATA") else {
+        return false;
+    };
+    let ext_path_norm = extension_dir().to_string_lossy().to_lowercase();
+    let rel = match browser.to_ascii_lowercase().as_str() {
+        "chrome" => r"Google\Chrome\User Data\Default",
+        "edge" => r"Microsoft\Edge\User Data\Default",
+        _ => return false,
+    };
+    let base = PathBuf::from(local).join(rel);
+    for fname in ["Secure Preferences", "Preferences"] {
+        let p = base.join(fname);
+        if let Ok(raw) = std::fs::read_to_string(p) {
+            let low = raw.to_lowercase();
+            if raw.contains("Velocity Integration Module")
+                || (!ext_path_norm.is_empty() && low.contains(&ext_path_norm.replace('\\', "\\\\")))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(not(windows))]
+pub fn is_extension_installed_in_browser(_browser: &str) -> bool {
+    false
+}
+
+pub fn open_browser_extensions_page(browser: &str) -> bool {
+    if let Ok(dir) = sync_embedded_extension() {
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            let _ = cb.set_text(dir.to_string_lossy().to_string());
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let (candidates, url, fallback_cmd) = match browser.to_ascii_lowercase().as_str() {
+            "chrome" => (
+                vec![
+                    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+                ],
+                "chrome://extensions",
+                "chrome",
+            ),
+            "edge" => (
+                vec![
+                    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                    r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+                ],
+                "edge://extensions",
+                "msedge",
+            ),
+            _ => return false,
+        };
+
+        for exe in candidates {
+            if Path::new(exe).exists() {
+                if std::process::Command::new(exe).arg(url).spawn().is_ok() {
+                    return true;
+                }
+            }
+        }
+        return std::process::Command::new("cmd")
+            .args(["/C", "start", "", fallback_cmd, url])
+            .spawn()
+            .is_ok();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = browser;
+        false
+    }
+}
+
 pub fn load_settings() -> AppSettings {
     let path = settings_path();
     if let Ok(data) = std::fs::read_to_string(path) {
@@ -260,4 +372,24 @@ pub fn run_virus_scanner(settings: &AppSettings, downloaded_file: &Path) {
         cmd.arg(&file_str);
     }
     let _ = cmd.spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sync_embedded_extension() {
+        let dir = sync_embedded_extension().expect("sync_embedded_extension should succeed");
+        let manifest = std::fs::read_to_string(dir.join("manifest.json")).unwrap();
+        assert!(manifest.contains("Velocity Integration Module"));
+        assert!(dir.join("background.js").exists());
+        assert!(dir.join("content.js").exists());
+        assert!(dir.join("content.css").exists());
+        assert!(dir.join("popup.html").exists());
+        assert!(dir.join("popup.js").exists());
+        assert!(dir.join("icons").join("icon16.png").metadata().unwrap().len() > 0);
+        assert!(dir.join("icons").join("icon48.png").metadata().unwrap().len() > 0);
+        assert!(dir.join("icons").join("icon128.png").metadata().unwrap().len() > 0);
+    }
 }

@@ -1,4 +1,6 @@
-use crate::bridge::{spawn_capture_bridge, spawn_clipboard_watcher, CaptureRequest};
+use crate::bridge::{
+    spawn_capture_bridge, spawn_clipboard_watcher, BatchCaptureRequest, CaptureRequest,
+};
 use crate::engine::{probe_url, DownloadManager, ExtraRequestHeaders, ProbeResult};
 use crate::model::{
     AppSettings, CompletionOptions, DownloadItem, DownloadStatus, ShutdownMode, SpeedLimitConfig,
@@ -197,6 +199,12 @@ pub struct SchedulerWinState {
     pub stop_edit: HWND,
 }
 
+pub struct BatchWinState {
+    pub hwnd: HWND,
+    pub lv: HWND,
+    pub req: BatchCaptureRequest,
+}
+
 pub struct NativeApp {
     pub runtime: tokio::runtime::Handle,
     pub manager: DownloadManager,
@@ -204,6 +212,7 @@ pub struct NativeApp {
     pub settings_shared: Arc<Mutex<AppSettings>>,
     pub bridge_enabled: Arc<AtomicBool>,
     pub capture_rx: mpsc::UnboundedReceiver<CaptureRequest>,
+    pub batch_rx: mpsc::UnboundedReceiver<BatchCaptureRequest>,
     pub probe_tx: mpsc::UnboundedSender<(String, Result<ProbeResult, String>)>,
     pub probe_rx: mpsc::UnboundedReceiver<(String, Result<ProbeResult, String>)>,
 
@@ -234,9 +243,11 @@ pub struct NativeApp {
     pub hover_tb_idx: i32,
 
     pub add_url_hwnd: HWND,
+    pub ext_setup_hwnd: HWND,
     pub download_info: Option<DownloadInfoState>,
     pub options_win: Option<OptionsWinState>,
     pub scheduler_win: Option<SchedulerWinState>,
+    pub batch_win: Option<BatchWinState>,
     pub progress_wins: HashMap<Uuid, ProgressWinState>,
     pub complete_wins: HashMap<Uuid, HWND>,
 
@@ -256,10 +267,12 @@ impl NativeApp {
     pub fn new(runtime: tokio::runtime::Handle) -> Self {
         let settings = load_settings();
         let downloads = load_downloads();
+        let _ = crate::storage::sync_embedded_extension();
         let settings_shared = Arc::new(Mutex::new(settings.clone()));
         let bridge_enabled = Arc::new(AtomicBool::new(settings.general.browser_integration_enabled));
 
         let (capture_tx, capture_rx) = mpsc::unbounded_channel();
+        let (batch_tx, batch_rx) = mpsc::unbounded_channel();
         let (probe_tx, probe_rx) = mpsc::unbounded_channel();
 
         spawn_capture_bridge(
@@ -268,6 +281,7 @@ impl NativeApp {
             bridge_enabled.clone(),
             settings_shared.clone(),
             capture_tx.clone(),
+            batch_tx,
         );
         spawn_clipboard_watcher(settings_shared.clone(), capture_tx);
 
@@ -295,6 +309,7 @@ impl NativeApp {
             settings_shared,
             bridge_enabled,
             capture_rx,
+            batch_rx,
             probe_tx,
             probe_rx,
             downloads,
@@ -321,9 +336,11 @@ impl NativeApp {
             list_hwnd: null_mut(),
             hover_tb_idx: -1,
             add_url_hwnd: null_mut(),
+            ext_setup_hwnd: null_mut(),
             download_info: None,
             options_win: None,
             scheduler_win: None,
+            batch_win: None,
             progress_wins: HashMap::new(),
             complete_wins: HashMap::new(),
             last_save: Instant::now(),
@@ -412,10 +429,15 @@ impl NativeApp {
         }
     }
 
-    pub fn poll_snapshots(&mut self) -> (Vec<CaptureRequest>, Vec<(String, Result<ProbeResult, String>)>, Vec<(Uuid, CompletionOptions, PathBuf)>, bool) {
+    pub fn poll_snapshots(&mut self) -> (Vec<CaptureRequest>, Vec<BatchCaptureRequest>, Vec<(String, Result<ProbeResult, String>)>, Vec<(Uuid, CompletionOptions, PathBuf)>, bool) {
         let mut captures = Vec::new();
         while let Ok(req) = self.capture_rx.try_recv() {
             captures.push(req);
+        }
+
+        let mut batch_reqs = Vec::new();
+        while let Ok(req) = self.batch_rx.try_recv() {
+            batch_reqs.push(req);
         }
 
         let mut probes = Vec::new();
@@ -492,7 +514,7 @@ impl NativeApp {
         }
 
         changed |= !completed_actions.is_empty();
-        (captures, probes, completed_actions, changed)
+        (captures, batch_reqs, probes, completed_actions, changed)
     }
 
     pub fn matches_filter(&self, item: &DownloadItem) -> bool {

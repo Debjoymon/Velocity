@@ -1,15 +1,44 @@
 {
   "manifest_version": 3,
   "name": "Velocity Integration Module",
-  "version": "1.0.0",
-  "description": "Catch browser downloads and open them automatically in Velocity Download Manager.",
-  "permissions": ["downloads", "storage"],
-  "host_permissions": ["http://127.0.0.1:17420/*"],
+  "version": "1.1.0",
+  "description": "Catch browser downloads with cookies, add right-click Velocity menus, and show a floating video download panel.",
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "permissions": [
+    "downloads",
+    "storage",
+    "cookies",
+    "contextMenus",
+    "webRequest",
+    "tabs",
+    "scripting"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
   "background": {
     "service_worker": "background.js"
   },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "css": ["content.css"],
+      "run_at": "document_idle",
+      "all_frames": true
+    }
+  ],
   "action": {
     "default_popup": "popup.html",
-    "default_title": "Velocity"
+    "default_title": "Velocity Download Manager",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
   }
 }

@@ -3,8 +3,10 @@ use serde::Deserialize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
+
+const MAX_HTTP_REQUEST_BYTES: usize = 2 * 1024 * 1024; // 2 MB cap for large cookies/batch links
 
 #[derive(Debug, Clone)]
 pub struct CaptureRequest {
@@ -13,6 +15,20 @@ pub struct CaptureRequest {
     pub referer: Option<String>,
     pub user_agent: Option<String>,
     pub cookies: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BatchLinkItem {
+    pub url: String,
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BatchCaptureRequest {
+    pub referer: Option<String>,
+    pub user_agent: Option<String>,
+    pub cookies: Option<String>,
+    pub links: Vec<BatchLinkItem>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -25,12 +41,68 @@ struct BrowserCapturePayload {
     cookies: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct BatchCapturePayload {
+    referrer: Option<String>,
+    referer: Option<String>,
+    user_agent: Option<String>,
+    cookies: Option<String>,
+    links: Vec<BatchLinkItem>,
+}
+
+async fn read_full_http_request(socket: &mut TcpStream) -> Option<String> {
+    let mut buf = Vec::with_capacity(8192);
+    let mut chunk = [0u8; 8192];
+    let mut header_end: Option<usize> = None;
+    let mut content_length: usize = 0;
+
+    loop {
+        let n = socket.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.len() > MAX_HTTP_REQUEST_BYTES {
+            return None;
+        }
+
+        if header_end.is_none() {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = Some(pos + 4);
+                let header_str = String::from_utf8_lossy(&buf[..pos]);
+                for line in header_str.lines() {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_length = v.trim().parse::<usize>().unwrap_or(0);
+                            if content_length > MAX_HTTP_REQUEST_BYTES {
+                                return None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(hend) = header_end {
+            if buf.len() >= hend + content_length {
+                break;
+            }
+        }
+    }
+
+    if buf.is_empty() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
 pub fn spawn_capture_bridge(
     runtime: tokio::runtime::Handle,
     port: u16,
     enabled_flag: Arc<AtomicBool>,
     settings_shared: Arc<Mutex<AppSettings>>,
     tx: mpsc::UnboundedSender<CaptureRequest>,
+    batch_tx: mpsc::UnboundedSender<BatchCaptureRequest>,
 ) {
     runtime.spawn(async move {
         let addr = format!("127.0.0.1:{port}");
@@ -43,19 +115,14 @@ pub fn spawn_capture_bridge(
                 continue;
             };
             let tx_c = tx.clone();
+            let batch_tx_c = batch_tx.clone();
             let enabled_c = enabled_flag.clone();
             let settings_c = settings_shared.clone();
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 65536];
-                let Ok(n) = socket.read(&mut buf).await else {
+                let Some(raw) = read_full_http_request(&mut socket).await else {
                     return;
                 };
-                if n == 0 {
-                    return;
-                }
-                let raw = String::from_utf8_lossy(&buf[..n]);
-                let mut lines = raw.lines();
-                let first_line = lines.next().unwrap_or("");
+                let first_line = raw.lines().next().unwrap_or("");
 
                 let cors_headers = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\n";
 
@@ -66,11 +133,13 @@ pub fn spawn_capture_bridge(
                 }
 
                 if first_line.starts_with("GET /ping") {
-                    let body = if enabled_c.load(Ordering::Relaxed) {
-                        r#"{"app":"Velocity","version":"1.0.0","enabled":true}"#
-                    } else {
-                        r#"{"app":"Velocity","version":"1.0.0","enabled":false}"#
-                    };
+                    let enabled = enabled_c.load(Ordering::Relaxed);
+                    let body = serde_json::json!({
+                        "app": "Velocity",
+                        "version": "1.1.0",
+                        "enabled": enabled
+                    })
+                    .to_string();
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{cors_headers}Content-Length: {}\r\n\r\n{body}",
                         body.len()
@@ -80,20 +149,80 @@ pub fn spawn_capture_bridge(
                 }
 
                 if first_line.starts_with("GET /config") {
-                    let (ctx_dl, ctx_all, panel_en, min_kb) = {
+                    let body = {
                         let s = settings_c.lock().unwrap();
-                        (
-                            s.general.ctx_menu_download,
-                            s.general.ctx_menu_download_all,
-                            s.general.panel_enabled,
-                            s.general.panel_min_kb,
-                        )
+                        let exts: Vec<&str> = s
+                            .file_types
+                            .capture_extensions
+                            .split_whitespace()
+                            .collect();
+                        let excl: Vec<&str> = s
+                            .file_types
+                            .excluded_sites
+                            .split_whitespace()
+                            .collect();
+                        serde_json::json!({
+                            "enabled": enabled_c.load(Ordering::Relaxed),
+                            "ctx_download": s.general.ctx_menu_download,
+                            "ctx_download_all": s.general.ctx_menu_download_all,
+                            "panel_enabled": s.general.panel_enabled,
+                            "panel_min_kb": s.general.panel_min_kb,
+                            "capture_extensions": exts,
+                            "excluded_sites": excl
+                        })
+                        .to_string()
                     };
-                    let body = format!(
-                        r#"{{"ctx_download":{ctx_dl},"ctx_download_all":{ctx_all},"panel_enabled":{panel_en},"panel_min_kb":{min_kb}}}"#
-                    );
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{cors_headers}Content-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    return;
+                }
+
+                if first_line.starts_with("POST /capture-batch") && enabled_c.load(Ordering::Relaxed) {
+                    if let Some(body_start) = raw.find("\r\n\r\n") {
+                        let json_str = &raw[body_start + 4..];
+                        if let Ok(payload) = serde_json::from_str::<BatchCapturePayload>(json_str.trim()) {
+                            let s = settings_c.lock().unwrap();
+                            let valid_links: Vec<BatchLinkItem> = payload
+                                .links
+                                .into_iter()
+                                .filter_map(|mut item| {
+                                    let u = item.url.trim().to_string();
+                                    if (u.starts_with("http://") || u.starts_with("https://"))
+                                        && !s.is_url_excluded(&u)
+                                    {
+                                        item.url = u;
+                                        Some(item)
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .collect();
+                            drop(s);
+
+                            if !valid_links.is_empty() {
+                                let count = valid_links.len();
+                                let _ = batch_tx_c.send(BatchCaptureRequest {
+                                    referer: payload.referrer.or(payload.referer),
+                                    user_agent: payload.user_agent,
+                                    cookies: payload.cookies,
+                                    links: valid_links,
+                                });
+                                let body = serde_json::json!({ "ok": true, "count": count }).to_string();
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{cors_headers}Content-Length: {}\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                let _ = socket.write_all(resp.as_bytes()).await;
+                                return;
+                            }
+                        }
+                    }
+                    let body = r#"{"ok":false,"error":"invalid batch payload"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n{cors_headers}Content-Length: {}\r\n\r\n{body}",
                         body.len()
                     );
                     let _ = socket.write_all(resp.as_bytes()).await;
@@ -149,7 +278,6 @@ pub fn spawn_clipboard_watcher(
         let Ok(mut clipboard) = arboard::Clipboard::new() else {
             return;
         };
-        // Seed initial clipboard so we don't pop up immediately on launch
         if let Ok(initial) = clipboard.get_text() {
             last_seen = initial.trim().to_string();
         }
@@ -196,5 +324,43 @@ pub fn read_clipboard_url() -> Option<String> {
         Some(t.to_string())
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_capture_payload_with_cookies_and_headers() {
+        let json = r#"{
+            "url": "https://drive.example.com/file.zip",
+            "filename": "file.zip",
+            "referrer": "https://drive.example.com/",
+            "user_agent": "Mozilla/5.0 Test",
+            "cookies": "SID=abc123; HSID=xyz789"
+        }"#;
+        let p: BrowserCapturePayload = serde_json::from_str(json).unwrap();
+        assert_eq!(p.url, "https://drive.example.com/file.zip");
+        assert_eq!(p.referrer.as_deref(), Some("https://drive.example.com/"));
+        assert_eq!(p.user_agent.as_deref(), Some("Mozilla/5.0 Test"));
+        assert_eq!(p.cookies.as_deref(), Some("SID=abc123; HSID=xyz789"));
+    }
+
+    #[test]
+    fn test_batch_capture_payload_deserialization() {
+        let json = r#"{
+            "referrer": "https://example.com/files",
+            "user_agent": "Mozilla/5.0 Test",
+            "cookies": "token=secret",
+            "links": [
+                {"url": "https://example.com/a.zip", "text": "Part 1"},
+                {"url": "https://example.com/b.mp4", "text": null}
+            ]
+        }"#;
+        let p: BatchCapturePayload = serde_json::from_str(json).unwrap();
+        assert_eq!(p.links.len(), 2);
+        assert_eq!(p.links[0].text.as_deref(), Some("Part 1"));
+        assert_eq!(p.cookies.as_deref(), Some("token=secret"));
     }
 }
