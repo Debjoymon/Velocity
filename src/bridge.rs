@@ -184,23 +184,24 @@ pub fn spawn_capture_bridge(
                     if let Some(body_start) = raw.find("\r\n\r\n") {
                         let json_str = &raw[body_start + 4..];
                         if let Ok(payload) = serde_json::from_str::<BatchCapturePayload>(json_str.trim()) {
-                            let s = settings_c.lock().unwrap();
-                            let valid_links: Vec<BatchLinkItem> = payload
-                                .links
-                                .into_iter()
-                                .filter_map(|mut item| {
-                                    let u = item.url.trim().to_string();
-                                    if (u.starts_with("http://") || u.starts_with("https://"))
-                                        && !s.is_url_excluded(&u)
-                                    {
-                                        item.url = u;
-                                        Some(item)
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .collect();
-                            drop(s);
+                            let valid_links: Vec<BatchLinkItem> = {
+                                let s = settings_c.lock().unwrap();
+                                payload
+                                    .links
+                                    .into_iter()
+                                    .filter_map(|mut item| {
+                                        let u = item.url.trim().to_string();
+                                        if (u.starts_with("http://") || u.starts_with("https://"))
+                                            && !s.is_url_excluded(&u)
+                                        {
+                                            item.url = u;
+                                            Some(item)
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .collect()
+                            };
 
                             if !valid_links.is_empty() {
                                 let count = valid_links.len();
