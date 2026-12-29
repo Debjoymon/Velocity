@@ -5,6 +5,9 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-windows:
     runs-on: windows-latest
@@ -24,16 +27,23 @@ jobs:
       - name: Build release binary
         run: cargo build --release --verbose
 
-      - name: Package release artifact
+      - name: Package release files
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item target\release\Velocity.exe dist\Velocity.exe
           Copy-Item -Recurse browser-extension dist\browser-extension
           Copy-Item README.md dist\README.md
+          Compress-Archive -Path dist\* -DestinationPath Velocity-Windows-x64.zip -Force
 
-      - name: Upload Velocity Windows artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: Velocity-Windows-x64
-          path: dist/
+      - name: Publish to GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view v1.0.0 *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload v1.0.0 dist\Velocity.exe Velocity-Windows-x64.zip --clobber
+          } else {
+            gh release create v1.0.0 dist\Velocity.exe Velocity-Windows-x64.zip --title "Velocity v1.0.0" --notes "Automated Windows x64 release build of Velocity Download Manager."
+          }
