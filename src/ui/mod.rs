@@ -1,8 +1,15 @@
-pub mod dialogs;
-pub mod download_info;
-pub mod icon_atlas;
-pub mod icons;
-pub mod main_window;
-pub mod options_window;
-pub mod progress_window;
-pub mod theme;
+#[cfg(windows)]
+pub mod download_info_win;
+#[cfg(windows)]
+pub mod extra_wins;
+#[cfg(windows)]
+pub mod main_win;
+#[cfg(windows)]
+pub mod options_win;
+#[cfg(windows)]
+pub mod progress_win;
+pub mod raster;
+#[cfg(windows)]
+pub mod state;
+#[cfg(windows)]
+pub mod win32_util;

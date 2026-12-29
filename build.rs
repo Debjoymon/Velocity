@@ -6,8 +6,31 @@ fn main() {
             let ico_path = std::path::Path::new(&out_dir).join("velocity.ico");
             write_ico(&ico_path);
 
+            let manifest = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
+  <assemblyIdentity version="1.0.0.0" processorArchitecture="*" name="Velocity.DownloadManager" type="win32"/>
+  <description>Velocity Download Manager</description>
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
+    </dependentAssembly>
+  </dependency>
+  <asmv3:application>
+    <asmv3:windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+    </asmv3:windowsSettings>
+  </asmv3:application>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+    </application>
+  </compatibility>
+</assembly>"#;
+
             let mut res = winresource::WindowsResource::new();
             res.set_icon(ico_path.to_str().expect("invalid ico path"));
+            res.set_manifest(manifest);
             res.set("ProductName", "Velocity");
             res.set("FileDescription", "Velocity Download Manager");
             res.set("OriginalFilename", "Velocity.exe");
@@ -28,7 +51,6 @@ fn write_ico(path: &std::path::Path) {
         if x < 0 || y < 0 || x >= size as i32 || y >= size as i32 {
             return;
         }
-        // Bottom-up row order for BMP inside ICO
         let by = (size as i32 - 1 - y) as usize;
         let idx = (by * size as usize + x as usize) * 4;
         if a == 255 {
@@ -46,7 +68,6 @@ fn write_ico(path: &std::path::Path) {
         }
     };
 
-    // Draw globe (blue-teal gradient with soft green land patches)
     let cx = 15.0f32;
     let cy = 14.0f32;
     let rad = 11.2f32;
@@ -59,9 +80,8 @@ fn write_ico(path: &std::path::Path) {
                 let edge_a = ((rad + 0.6 - d).clamp(0.0, 1.0) * 255.0) as u8;
                 let nx = dx / rad;
                 let ny = dy / rad;
-                let light = (1.0 - ((nx + 0.35) * (nx + 0.35) + (ny + 0.35) * (ny + 0.35)).sqrt() * 0.55)
+                let light = (1.0 - ((nx + 0.35).powi(2) + (ny + 0.35).powi(2)).sqrt() * 0.55)
                     .clamp(0.25, 1.0);
-                // Simple land/ocean pattern
                 let land_val = (nx * 3.1 + ny * 1.9).sin() + (ny * 4.0 - nx * 2.2).cos() * 0.6;
                 let (mut r, mut g, mut b) = if land_val > 0.35 {
                     (58.0, 185.0, 82.0)
@@ -89,7 +109,6 @@ fn write_ico(path: &std::path::Path) {
         }
     }
 
-    // Draw bold green speed arrow pointing right across bottom half (IDM style)
     for y in 12..30i32 {
         for x in 3..30i32 {
             let in_shaft = (18..=24).contains(&y) && (4..=19).contains(&x);
@@ -110,39 +129,33 @@ fn write_ico(path: &std::path::Path) {
         }
     }
 
-    let and_mask_size = (size * size / 8) as usize; // 128 bytes
+    let and_mask_size = (size * size / 8) as usize;
     let dib_header_size: u32 = 40;
     let image_size = dib_header_size + pixels.len() as u32 + and_mask_size as u32;
 
     let mut ico = Vec::with_capacity(6 + 16 + image_size as usize);
-    // ICONDIR
-    ico.extend_from_slice(&0u16.to_le_bytes()); // reserved
-    ico.extend_from_slice(&1u16.to_le_bytes()); // type: 1 = icon
-    ico.extend_from_slice(&1u16.to_le_bytes()); // count
-
-    // ICONDIRENTRY
+    ico.extend_from_slice(&0u16.to_le_bytes());
+    ico.extend_from_slice(&1u16.to_le_bytes());
+    ico.extend_from_slice(&1u16.to_le_bytes());
     ico.push(size as u8);
     ico.push(size as u8);
-    ico.push(0); // color count
-    ico.push(0); // reserved
-    ico.extend_from_slice(&1u16.to_le_bytes()); // planes
-    ico.extend_from_slice(&32u16.to_le_bytes()); // bpp
+    ico.push(0);
+    ico.push(0);
+    ico.extend_from_slice(&1u16.to_le_bytes());
+    ico.extend_from_slice(&32u16.to_le_bytes());
     ico.extend_from_slice(&image_size.to_le_bytes());
-    ico.extend_from_slice(&22u32.to_le_bytes()); // offset
-
-    // BITMAPINFOHEADER
+    ico.extend_from_slice(&22u32.to_le_bytes());
     ico.extend_from_slice(&dib_header_size.to_le_bytes());
     ico.extend_from_slice(&(size as i32).to_le_bytes());
-    ico.extend_from_slice(&((size * 2) as i32).to_le_bytes()); // height * 2 (XOR + AND)
-    ico.extend_from_slice(&1u16.to_le_bytes()); // planes
-    ico.extend_from_slice(&32u16.to_le_bytes()); // bit count
-    ico.extend_from_slice(&0u32.to_le_bytes()); // compression (BI_RGB)
+    ico.extend_from_slice(&((size * 2) as i32).to_le_bytes());
+    ico.extend_from_slice(&1u16.to_le_bytes());
+    ico.extend_from_slice(&32u16.to_le_bytes());
+    ico.extend_from_slice(&0u32.to_le_bytes());
     ico.extend_from_slice(&((pixels.len() + and_mask_size) as u32).to_le_bytes());
     ico.extend_from_slice(&0i32.to_le_bytes());
     ico.extend_from_slice(&0i32.to_le_bytes());
     ico.extend_from_slice(&0u32.to_le_bytes());
     ico.extend_from_slice(&0u32.to_le_bytes());
-
     ico.extend_from_slice(&pixels);
     ico.resize(ico.len() + and_mask_size, 0);
 

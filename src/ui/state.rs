@@ -1,0 +1,576 @@
+use crate::bridge::{spawn_capture_bridge, spawn_clipboard_watcher, CaptureRequest};
+use crate::engine::{probe_url, DownloadManager, ExtraRequestHeaders, ProbeResult};
+use crate::model::{
+    AppSettings, CompletionOptions, DownloadItem, DownloadStatus, ShutdownMode, SpeedLimitConfig,
+};
+use crate::storage::{
+    load_downloads, load_settings, open_file, open_folder, run_completion_power_action,
+    save_downloads, save_settings, set_launch_on_startup,
+};
+use crate::ui::raster::win32::NativeIcons;
+use crate::ui::win32_util::{create_ui_font, rgb};
+use chrono::Local;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+use uuid::Uuid;
+use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Graphics::Gdi::{CreateSolidBrush, HBRUSH, HFONT};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SidebarFilter {
+    All,
+    Category(String),
+    Unfinished,
+    UnfinishedCategory(String),
+    Finished,
+    FinishedCategory(String),
+    Grabber,
+    Queue(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortColumn {
+    FileName,
+    Size,
+    Status,
+    TimeLeft,
+    Rate,
+    LastTry,
+    Description,
+}
+
+pub struct DownloadInfoState {
+    pub hwnd: HWND,
+    pub url_edit: HWND,
+    pub cat_combo: HWND,
+    pub save_edit: HWND,
+    pub rem_check: HWND,
+    pub rem_group: HWND,
+    pub rem_dir_edit: HWND,
+    pub desc_edit: HWND,
+    pub icon_ctrl: HWND,
+    pub size_label: HWND,
+    pub preview_box: HWND,
+    pub url: String,
+    pub final_url: Option<String>,
+    pub file_name: String,
+    pub category: String,
+    pub content_length: Option<u64>,
+    pub resume_capable: bool,
+    pub headers_preview: Vec<(String, String)>,
+    pub probing: bool,
+    pub probe_error: Option<String>,
+    pub show_preview: bool,
+    pub referer: Option<String>,
+    pub user_agent: Option<String>,
+    pub cookies: Option<String>,
+    pub auth_user: Option<String>,
+    pub auth_pass: Option<String>,
+}
+
+pub struct ProgressWinState {
+    pub hwnd: HWND,
+    pub tab_ctrl: HWND,
+    pub card_hwnd: HWND,
+    pub url_lbl: HWND,
+    pub status_lbl: HWND,
+    pub size_lbl: HWND,
+    pub dl_lbl: HWND,
+    pub rate_lbl: HWND,
+    pub eta_lbl: HWND,
+    pub resume_lbl: HWND,
+    pub pbar_hwnd: HWND,
+    pub details_btn: HWND,
+    pub pause_btn: HWND,
+    pub cancel_btn: HWND,
+    pub seg_caption: HWND,
+    pub seg_bar: HWND,
+    pub seg_list: HWND,
+    // Speed limiter tab controls
+    pub sl_check: HWND,
+    pub sl_lbl: HWND,
+    pub sl_edit: HWND,
+    pub sl_unit: HWND,
+    pub sl_rem: HWND,
+    // Completion tab controls
+    pub cp_dlg: HWND,
+    pub cp_open_file: HWND,
+    pub cp_open_dir: HWND,
+    pub cp_exit: HWND,
+    pub cp_shut_lbl: HWND,
+    pub cp_shut_combo: HWND,
+    pub show_details: bool,
+    pub current_tab: i32,
+}
+
+pub struct OptionsWinState {
+    pub hwnd: HWND,
+    pub tab_ctrl: HWND,
+    pub header_icon: HWND,
+    pub header_title: HWND,
+    pub header_line: HWND,
+    pub draft: AppSettings,
+    pub current_tab: i32,
+    pub panels: [Vec<HWND>; 9],
+    // Key controls we read on OK / events
+    pub gen_startup: HWND,
+    pub gen_clip: HWND,
+    pub gen_browsers_lv: HWND,
+    pub conn_max_combo: HWND,
+    pub conn_ex_lv: HWND,
+    pub conn_lim_check: HWND,
+    pub conn_lim_mb: HWND,
+    pub conn_lim_hr: HWND,
+    pub conn_lim_warn: HWND,
+    pub ft_edit: HWND,
+    pub sav_cat_combo: HWND,
+    pub sav_dir_edit: HWND,
+    pub sav_tmp_edit: HWND,
+    pub dl_show_start: HWND,
+    pub dl_show_comp: HWND,
+    pub dl_dup_rename: HWND,
+    pub dl_dup_over: HWND,
+    pub dl_dup_ask: HWND,
+    pub prx_enable: HWND,
+    pub prx_url: HWND,
+    pub prx_user: HWND,
+    pub prx_pass: HWND,
+    pub log_lv: HWND,
+    pub log_site: HWND,
+    pub log_user: HWND,
+    pub log_pass: HWND,
+    pub snd_enable: HWND,
+    pub snd_comp: HWND,
+    pub snd_err: HWND,
+    pub selected_save_cat: String,
+}
+
+pub struct SchedulerWinState {
+    pub hwnd: HWND,
+    pub conc_combo: HWND,
+    pub start_chk: HWND,
+    pub start_edit: HWND,
+    pub stop_chk: HWND,
+    pub stop_edit: HWND,
+}
+
+pub struct NativeApp {
+    pub runtime: tokio::runtime::Handle,
+    pub manager: DownloadManager,
+    pub settings: AppSettings,
+    pub settings_shared: Arc<Mutex<AppSettings>>,
+    pub bridge_enabled: Arc<AtomicBool>,
+    pub capture_rx: mpsc::UnboundedReceiver<CaptureRequest>,
+    pub probe_tx: mpsc::UnboundedSender<(String, Result<ProbeResult, String>)>,
+    pub probe_rx: mpsc::UnboundedReceiver<(String, Result<ProbeResult, String>)>,
+
+    pub downloads: Vec<DownloadItem>,
+    pub displayed_ids: Vec<Uuid>,
+    pub selected_id: Option<Uuid>,
+    pub filter: SidebarFilter,
+    pub sort_col: SortColumn,
+    pub sort_asc: bool,
+    pub show_categories: bool,
+    pub active_queues: HashSet<String>,
+
+    pub icons: NativeIcons,
+    pub font_ui: HFONT,
+    pub font_bold: HFONT,
+    pub font_small: HFONT,
+    pub brush_bg: HBRUSH,
+    pub brush_white: HBRUSH,
+    pub brush_toolbar: HBRUSH,
+    pub brush_shade: HBRUSH,
+
+    pub main_hwnd: HWND,
+    pub toolbar_hwnd: HWND,
+    pub cat_label_hwnd: HWND,
+    pub cat_close_hwnd: HWND,
+    pub tree_hwnd: HWND,
+    pub list_hwnd: HWND,
+    pub hover_tb_idx: i32,
+
+    pub add_url_hwnd: HWND,
+    pub download_info: Option<DownloadInfoState>,
+    pub options_win: Option<OptionsWinState>,
+    pub scheduler_win: Option<SchedulerWinState>,
+    pub progress_wins: HashMap<Uuid, ProgressWinState>,
+    pub complete_wins: HashMap<Uuid, HWND>,
+
+    pub last_save: Instant,
+    pub last_sched_check: Instant,
+    pub dirty: bool,
+}
+
+thread_local! {
+    pub static APP: RefCell<Option<NativeApp>> = const { RefCell::new(None) };
+}
+
+impl NativeApp {
+    pub fn new(runtime: tokio::runtime::Handle) -> Self {
+        let settings = load_settings();
+        let downloads = load_downloads();
+        let settings_shared = Arc::new(Mutex::new(settings.clone()));
+        let bridge_enabled = Arc::new(AtomicBool::new(settings.general.browser_integration_enabled));
+
+        let (capture_tx, capture_rx) = mpsc::unbounded_channel();
+        let (probe_tx, probe_rx) = mpsc::unbounded_channel();
+
+        spawn_capture_bridge(
+            runtime.clone(),
+            settings.general.bridge_port,
+            bridge_enabled.clone(),
+            capture_tx.clone(),
+        );
+        spawn_clipboard_watcher(settings_shared.clone(), capture_tx);
+
+        let manager = DownloadManager::new(runtime.clone());
+        let icons = NativeIcons::new();
+
+        // Crisp 9pt ClearType Segoe UI at 96 DPI = -12px height
+        let font_ui = create_ui_font(-12, false);
+        let font_bold = create_ui_font(-13, true);
+        let font_small = create_ui_font(-11, false);
+
+        let brush_bg = unsafe { CreateSolidBrush(rgb(240, 240, 240)) };
+        let brush_white = unsafe { CreateSolidBrush(rgb(255, 255, 255)) };
+        let brush_toolbar = unsafe { CreateSolidBrush(rgb(245, 246, 247)) };
+        let brush_shade = unsafe { CreateSolidBrush(rgb(198, 192, 204)) };
+
+        Self {
+            runtime,
+            manager,
+            settings,
+            settings_shared,
+            bridge_enabled,
+            capture_rx,
+            probe_tx,
+            probe_rx,
+            downloads,
+            displayed_ids: Vec::new(),
+            selected_id: None,
+            filter: SidebarFilter::All,
+            sort_col: SortColumn::LastTry,
+            sort_asc: false,
+            show_categories: true,
+            active_queues: HashSet::new(),
+            icons,
+            font_ui,
+            font_bold,
+            font_small,
+            brush_bg,
+            brush_white,
+            brush_toolbar,
+            brush_shade,
+            main_hwnd: null_mut(),
+            toolbar_hwnd: null_mut(),
+            cat_label_hwnd: null_mut(),
+            cat_close_hwnd: null_mut(),
+            tree_hwnd: null_mut(),
+            list_hwnd: null_mut(),
+            hover_tb_idx: -1,
+            add_url_hwnd: null_mut(),
+            download_info: None,
+            options_win: None,
+            scheduler_win: None,
+            progress_wins: HashMap::new(),
+            complete_wins: HashMap::new(),
+            last_save: Instant::now(),
+            last_sched_check: Instant::now(),
+            dirty: false,
+        }
+    }
+
+    pub fn sync_settings(&mut self) {
+        self.bridge_enabled
+            .store(self.settings.general.browser_integration_enabled, Ordering::Relaxed);
+        *self.settings_shared.lock().unwrap() = self.settings.clone();
+        set_launch_on_startup(self.settings.general.launch_on_startup);
+        save_settings(&self.settings);
+    }
+
+    pub fn spawn_probe(
+        &self,
+        url: String,
+        referer: Option<String>,
+        user_agent: Option<String>,
+        cookies: Option<String>,
+        auth_user: Option<String>,
+        auth_pass: Option<String>,
+    ) {
+        let tx = self.probe_tx.clone();
+        let settings_clone = self.settings.clone();
+        let extra = ExtraRequestHeaders {
+            referer,
+            user_agent,
+            cookies,
+            auth_user,
+            auth_pass,
+        };
+        self.runtime.spawn(async move {
+            let res = probe_url(url.clone(), settings_clone, extra).await;
+            let _ = tx.send((url, res));
+        });
+    }
+
+    pub fn start_or_resume_id(&mut self, id: Uuid, open_prog: bool) {
+        let clone_opt = if let Some(item) = self.downloads.iter_mut().find(|d| d.id == id) {
+            if item.status == DownloadStatus::Complete {
+                return;
+            }
+            item.last_try = Local::now();
+            item.status = DownloadStatus::Connecting;
+            Some(item.clone())
+        } else {
+            None
+        };
+        if let Some(clone) = clone_opt {
+            self.manager.start_or_resume(clone.clone(), self.settings.clone());
+            self.dirty = true;
+            if open_prog {
+                // Will be opened by caller outside borrow if needed
+            }
+        }
+    }
+
+    pub fn pump_queues(&mut self) {
+        let max_conc = self.settings.scheduler.max_concurrent.max(1);
+        let active_queues: Vec<String> = self.active_queues.iter().cloned().collect();
+        for qname in active_queues {
+            let active_in_q = self
+                .downloads
+                .iter()
+                .filter(|d| d.queue_name.as_deref() == Some(qname.as_str()) && d.status.is_active())
+                .count();
+            if active_in_q < max_conc {
+                let slots = max_conc - active_in_q;
+                let to_start: Vec<Uuid> = self
+                    .downloads
+                    .iter()
+                    .filter(|d| {
+                        d.queue_name.as_deref() == Some(qname.as_str())
+                            && matches!(d.status, DownloadStatus::Queued | DownloadStatus::Paused)
+                    })
+                    .take(slots)
+                    .map(|d| d.id)
+                    .collect();
+                for id in to_start {
+                    self.start_or_resume_id(id, false);
+                }
+            }
+        }
+    }
+
+    pub fn poll_snapshots(&mut self) -> (Vec<CaptureRequest>, Vec<(String, Result<ProbeResult, String>)>, Vec<(Uuid, CompletionOptions, PathBuf)>, bool) {
+        let mut captures = Vec::new();
+        while let Ok(req) = self.capture_rx.try_recv() {
+            captures.push(req);
+        }
+
+        let mut probes = Vec::new();
+        while let Ok(p) = self.probe_rx.try_recv() {
+            probes.push(p);
+        }
+
+        let snapshots = self.manager.poll_snapshots();
+        let mut completed_actions = Vec::new();
+        let mut changed = !snapshots.is_empty();
+        let now_ts = Local::now().timestamp();
+
+        for (id, snap, _finished) in snapshots {
+            if snap.quota_delta_bytes > 0 {
+                self.settings.record_quota_bytes(now_ts, snap.quota_delta_bytes);
+            }
+            if let Some(item) = self.downloads.iter_mut().find(|d| d.id == id) {
+                item.status = snap.status.clone();
+                item.downloaded = snap.downloaded;
+                item.total_size = snap.total_size;
+                item.resume_capable = snap.resume_capable;
+                item.transfer_rate_bps = snap.transfer_rate_bps;
+                item.eta_secs = snap.eta_secs;
+                if !snap.segments.is_empty() {
+                    item.segments = snap.segments;
+                }
+                if let Some(fp) = snap.final_path {
+                    item.save_path = fp.clone();
+                    if let Some(name) = fp.file_name() {
+                        item.file_name = name.to_string_lossy().to_string();
+                    }
+                }
+                if snap.completed_now {
+                    self.dirty = true;
+                    completed_actions.push((
+                        item.id,
+                        item.completion_opts.clone(),
+                        item.save_path.clone(),
+                    ));
+                }
+            }
+        }
+
+        if self.last_sched_check.elapsed() >= Duration::from_secs(1) {
+            self.last_sched_check = Instant::now();
+            let now_hm = Local::now().format("%H:%M").to_string();
+            if self.settings.scheduler.start_enabled && now_hm == self.settings.scheduler.start_time {
+                self.active_queues.insert("Main Download Queue".into());
+            }
+            if self.settings.scheduler.stop_enabled && now_hm == self.settings.scheduler.stop_time {
+                self.active_queues.remove("Main Download Queue");
+            }
+            self.pump_queues();
+        }
+
+        if self.dirty || self.last_save.elapsed() >= Duration::from_secs(5) {
+            save_downloads(&self.downloads);
+            save_settings(&self.settings);
+            self.last_save = Instant::now();
+            self.dirty = false;
+        }
+
+        // Execute immediate side effects for completed files (open file/folder/power action)
+        for (_, opts, path) in &completed_actions {
+            if opts.open_file {
+                open_file(path);
+            }
+            if opts.open_folder {
+                open_folder(path);
+            }
+            if opts.shutdown_mode != ShutdownMode::None {
+                run_completion_power_action(opts.shutdown_mode);
+            }
+        }
+
+        changed |= !completed_actions.is_empty();
+        (captures, probes, completed_actions, changed)
+    }
+
+    pub fn matches_filter(&self, item: &DownloadItem) -> bool {
+        match &self.filter {
+            SidebarFilter::All => true,
+            SidebarFilter::Category(cat) => item.category.eq_ignore_ascii_case(cat),
+            SidebarFilter::Unfinished => item.status.is_unfinished(),
+            SidebarFilter::UnfinishedCategory(cat) => {
+                item.status.is_unfinished() && item.category.eq_ignore_ascii_case(cat)
+            }
+            SidebarFilter::Finished => item.status == DownloadStatus::Complete,
+            SidebarFilter::FinishedCategory(cat) => {
+                item.status == DownloadStatus::Complete && item.category.eq_ignore_ascii_case(cat)
+            }
+            SidebarFilter::Grabber => false,
+            SidebarFilter::Queue(q) => item.queue_name.as_deref() == Some(q.as_str()),
+        }
+    }
+
+    pub fn sorted_filtered_ids(&self) -> Vec<Uuid> {
+        let mut filtered: Vec<&DownloadItem> = self
+            .downloads
+            .iter()
+            .filter(|d| self.matches_filter(d))
+            .collect();
+        filtered.sort_by(|a, b| {
+            let ord = match self.sort_col {
+                SortColumn::FileName => a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase()),
+                SortColumn::Size => a.total_size.unwrap_or(0).cmp(&b.total_size.unwrap_or(0)),
+                SortColumn::Status => a
+                    .status
+                    .display_text(a.downloaded, a.total_size)
+                    .cmp(&b.status.display_text(b.downloaded, b.total_size)),
+                SortColumn::TimeLeft => a.eta_secs.unwrap_or(u64::MAX).cmp(&b.eta_secs.unwrap_or(u64::MAX)),
+                SortColumn::Rate => a
+                    .transfer_rate_bps
+                    .partial_cmp(&b.transfer_rate_bps)
+                    .unwrap_or(std::cmp::Ordering::Equal),
+                SortColumn::LastTry => a.last_try.cmp(&b.last_try),
+                SortColumn::Description => a.description.cmp(&b.description),
+            };
+            if self.sort_asc { ord } else { ord.reverse() }
+        });
+        filtered.into_iter().map(|d| d.id).collect()
+    }
+
+    pub fn selected_capabilities(&self) -> (bool, bool, bool, bool, bool) {
+        let sel = self.selected_id.and_then(|id| self.downloads.iter().find(|d| d.id == id));
+        let can_resume = sel
+            .map(|d| matches!(d.status, DownloadStatus::Paused | DownloadStatus::Queued | DownloadStatus::Error(_)))
+            .unwrap_or(false);
+        let can_stop = sel.map(|d| d.status.is_active()).unwrap_or(false);
+        let any_active = self.downloads.iter().any(|d| d.status.is_active());
+        let can_delete = sel.is_some();
+        let any_completed = self.downloads.iter().any(|d| d.status == DownloadStatus::Complete);
+        (can_resume, can_stop, any_active, can_delete, any_completed)
+    }
+
+    pub fn save_all(&self) {
+        save_downloads(&self.downloads);
+        save_settings(&self.settings);
+    }
+
+    pub fn create_download_item(
+        &mut self,
+        url: String,
+        final_url: Option<String>,
+        file_name: String,
+        save_path: PathBuf,
+        category: String,
+        description: String,
+        total_size: Option<u64>,
+        resume_capable: bool,
+        referer: Option<String>,
+        user_agent: Option<String>,
+        cookies: Option<String>,
+        auth_user: Option<String>,
+        auth_pass: Option<String>,
+        start_now: bool,
+    ) -> DownloadItem {
+        let id = Uuid::new_v4();
+        let item = DownloadItem {
+            id,
+            url,
+            final_url,
+            file_name,
+            save_path,
+            category,
+            description,
+            total_size,
+            downloaded: 0,
+            status: if start_now {
+                DownloadStatus::Connecting
+            } else {
+                DownloadStatus::Queued
+            },
+            resume_capable,
+            transfer_rate_bps: 0.0,
+            eta_secs: None,
+            last_try: Local::now(),
+            queue_name: if start_now {
+                None
+            } else {
+                Some("Main Download Queue".to_string())
+            },
+            segments: Vec::new(),
+            speed_limit: SpeedLimitConfig::default(),
+            completion_opts: CompletionOptions {
+                show_complete_dialog: self.settings.downloads.show_complete_dialog,
+                ..Default::default()
+            },
+            referer,
+            user_agent,
+            cookies,
+            auth_user,
+            auth_pass,
+        };
+        self.downloads.push(item.clone());
+        self.selected_id = Some(id);
+        self.dirty = true;
+        if start_now {
+            self.manager.start_or_resume(item.clone(), self.settings.clone());
+        }
+        item
+    }
+}

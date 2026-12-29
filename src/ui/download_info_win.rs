@@ -1,0 +1,409 @@
+use crate::engine::ProbeResult;
+use crate::model::{detect_category, format_size};
+use crate::ui::main_win::refresh_main_list;
+use crate::ui::progress_win::open_progress_window;
+use crate::ui::raster::file_icon_kind_for;
+use crate::ui::state::{DownloadInfoState, APP};
+use crate::ui::win32_util::{
+    create_child, get_hinstance, get_window_text, rgb, set_window_text, to_wide,
+};
+use std::path::PathBuf;
+use std::ptr::{null, null_mut};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{CreateSolidBrush, SetBkColor, SetTextColor, HDC};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, EnableWindow, LoadCursorW, RegisterClassExW,
+    SendMessageW, SetWindowPos, ShowWindow, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX,
+    BS_DEFPUSHBUTTON, BS_GROUPBOX, BS_PUSHBUTTON, BST_CHECKED, BST_UNCHECKED, CB_ADDSTRING,
+    CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST, ES_AUTOHSCROLL, ES_MULTILINE,
+    ES_READONLY, ICON_SMALL, IDC_ARROW, SS_CENTER, SS_ICON, SS_RIGHT, STM_SETICON, SWP_NOMOVE,
+    SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_SETICON,
+    WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
+};
+
+const IDC_DI_CAT: usize = 4001;
+const IDC_DI_BROWSE: usize = 4002;
+const IDC_DI_REM_CHK: usize = 4003;
+const IDC_DI_PREVIEW: usize = 4004;
+const IDC_DI_LATER: usize = 4005;
+const IDC_DI_START: usize = 4006;
+const IDC_DI_CANCEL: usize = 4007;
+
+#[allow(clippy::too_many_arguments)]
+pub fn open_download_info_window(
+    owner: HWND,
+    url: String,
+    suggested_name: Option<String>,
+    referer: Option<String>,
+    user_agent: Option<String>,
+    cookies: Option<String>,
+    auth_user: Option<String>,
+    auth_pass: Option<String>,
+) {
+    // Close any previous info dialog cleanly
+    APP.with(|c| {
+        if let Some(prev) = c.borrow_mut().as_mut().unwrap().download_info.take() {
+            unsafe { DestroyWindow(prev.hwnd) };
+        }
+    });
+
+    let hinst = get_hinstance();
+    let cls = to_wide("VelocityDownloadInfoWnd");
+    unsafe {
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(download_info_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: null_mut(),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: CreateSolidBrush(rgb(240, 240, 240)),
+            lpszMenuName: null(),
+            lpszClassName: cls.as_ptr(),
+            hIconSm: null_mut(),
+        };
+        RegisterClassExW(&wc);
+
+        let (font, icon_sm, file_name, category, cats, dir, save_as, rem_checked, ficon48) =
+            APP.with(|c| {
+                let opt = c.borrow();
+                let a = opt.as_ref().unwrap();
+                let fname = suggested_name
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| crate::engine::extract_filename(None, &url));
+                let cat = detect_category(&fname, &a.settings);
+                let d = a.settings.dir_for_category(&cat);
+                let sa = d.join(&fname).to_string_lossy().to_string();
+                let rem = *a.settings.save_to.remember_category_paths.get(&cat).unwrap_or(&true);
+                let ic = a.icons.file_48(file_icon_kind_for(&fname));
+                (
+                    a.font_ui,
+                    a.icons.app_icon_small,
+                    fname,
+                    cat,
+                    a.settings.all_categories(),
+                    d.to_string_lossy().to_string(),
+                    sa,
+                    rem,
+                    ic,
+                )
+            });
+
+        let hwnd = CreateWindowExW(
+            0,
+            cls.as_ptr(),
+            to_wide("Download File Info").as_ptr(),
+            WS_CAPTION | WS_SYSMENU,
+            240,
+            190,
+            568,
+            286,
+            owner,
+            null_mut(),
+            hinst,
+            null_mut(),
+        );
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, icon_sm as isize);
+
+        // URL
+        create_child(0, "STATIC", "URL", WS_CHILD | WS_VISIBLE | SS_RIGHT as u32, 10, 17, 68, 18, hwnd, 0, font);
+        let url_edit = create_child(0, "EDIT", &url, WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL as u32, 86, 14, 344, 22, hwnd, 0, font);
+
+        // Category
+        create_child(0, "STATIC", "Category", WS_CHILD | WS_VISIBLE | SS_RIGHT as u32, 10, 46, 68, 18, hwnd, 0, font);
+        let cat_combo = create_child(0, "COMBOBOX", "", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST as u32, 86, 43, 210, 180, hwnd, IDC_DI_CAT, font);
+        let mut sel_idx = 0usize;
+        for (i, c_name) in cats.iter().enumerate() {
+            SendMessageW(cat_combo, CB_ADDSTRING, 0, to_wide(c_name).as_ptr() as isize);
+            if *c_name == category {
+                sel_idx = i;
+            }
+        }
+        SendMessageW(cat_combo, CB_SETCURSEL, sel_idx, 0);
+
+        // Save As
+        create_child(0, "STATIC", "Save As", WS_CHILD | WS_VISIBLE | SS_RIGHT as u32, 10, 75, 68, 18, hwnd, 0, font);
+        let save_edit = create_child(0, "EDIT", &save_as, WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL as u32, 86, 72, 310, 22, hwnd, 0, font);
+        create_child(0, "BUTTON", "...", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 402, 71, 28, 24, hwnd, IDC_DI_BROWSE, font);
+
+        // Remember path group box + overlapping checkbox (Screenshot #4)
+        let rem_group = create_child(0, "BUTTON", "", WS_CHILD | WS_VISIBLE | BS_GROUPBOX as u32, 86, 104, 344, 54, hwnd, 0, font);
+        let rem_title = format!("Remember this path for \"{category}\" category");
+        let rem_check = create_child(0, "BUTTON", &rem_title, WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX as u32, 96, 100, 280, 18, hwnd, IDC_DI_REM_CHK, font);
+        SendMessageW(rem_check, BM_SETCHECK, if rem_checked { BST_CHECKED } else { BST_UNCHECKED } as usize, 0);
+        let rem_dir_edit = create_child(0, "EDIT", &dir, WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL as u32, 96, 124, 322, 22, hwnd, 0, font);
+        EnableWindow(rem_dir_edit, if rem_checked { 1 } else { 0 });
+
+        // Description
+        create_child(0, "STATIC", "Description", WS_CHILD | WS_VISIBLE | SS_RIGHT as u32, 10, 174, 68, 18, hwnd, 0, font);
+        let desc_edit = create_child(0, "EDIT", "", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL as u32, 86, 171, 344, 22, hwnd, 0, font);
+
+        // Right column: 48x48 icon + file size + Preview button
+        let icon_ctrl = create_child(0, "STATIC", "", WS_CHILD | WS_VISIBLE | SS_ICON as u32, 470, 32, 48, 48, hwnd, 0, font);
+        SendMessageW(icon_ctrl, STM_SETICON, ficon48 as usize, 0);
+        let size_label = create_child(0, "STATIC", "Fetching...", WS_CHILD | WS_VISIBLE | SS_CENTER as u32, 444, 86, 100, 18, hwnd, 0, font);
+        create_child(0, "BUTTON", "Preview", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 448, 114, 92, 26, hwnd, IDC_DI_PREVIEW, font);
+
+        // Bottom buttons
+        create_child(0, "BUTTON", "Download Later", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 86, 208, 112, 28, hwnd, IDC_DI_LATER, font);
+        create_child(0, "BUTTON", "Start Download", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON as u32, 208, 208, 114, 28, hwnd, IDC_DI_START, font);
+        create_child(0, "BUTTON", "Cancel", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 332, 208, 98, 28, hwnd, IDC_DI_CANCEL, font);
+
+        // Expandable preview headers box (initially hidden)
+        let preview_box = create_child(
+            0,
+            "EDIT",
+            "",
+            WS_CHILD | WS_BORDER | WS_VSCROLL | ES_MULTILINE as u32 | ES_READONLY as u32,
+            14,
+            246,
+            524,
+            110,
+            hwnd,
+            0,
+            font,
+        );
+
+        let url_c = url.clone();
+        APP.with(|c| {
+            let mut opt = c.borrow_mut();
+            let a = opt.as_mut().unwrap();
+            a.spawn_probe(url_c, referer.clone(), user_agent.clone(), cookies.clone(), auth_user.clone(), auth_pass.clone());
+            a.download_info = Some(DownloadInfoState {
+                hwnd,
+                url_edit,
+                cat_combo,
+                save_edit,
+                rem_check,
+                rem_group,
+                rem_dir_edit,
+                desc_edit,
+                icon_ctrl,
+                size_label,
+                preview_box,
+                url,
+                final_url: None,
+                file_name,
+                category,
+                content_length: None,
+                resume_capable: false,
+                headers_preview: Vec::new(),
+                probing: true,
+                probe_error: None,
+                show_preview: false,
+                referer,
+                user_agent,
+                cookies,
+                auth_user,
+                auth_pass,
+            });
+        });
+
+        ShowWindow(hwnd, SW_SHOW);
+    }
+}
+
+pub fn update_download_info_probe(url: &str, res: Result<ProbeResult, String>) {
+    unsafe {
+        APP.with(|c| {
+            let mut opt = c.borrow_mut();
+            let Some(a) = opt.as_mut() else { return };
+            let Some(di) = a.download_info.as_mut() else { return };
+            if di.url != url {
+                return;
+            }
+            di.probing = false;
+            match res {
+                Ok(probe) => {
+                    di.probe_error = None;
+                    di.final_url = Some(probe.final_url);
+                    di.content_length = probe.content_length;
+                    di.resume_capable = probe.resume_capable;
+                    di.headers_preview = probe.headers_preview;
+                    if let Some(sz) = probe.content_length {
+                        set_window_text(di.size_label, &format_size(sz));
+                    } else {
+                        set_window_text(di.size_label, "Unknown");
+                    }
+                    if !probe.file_name.is_empty() {
+                        di.file_name = probe.file_name.clone();
+                        let cat = detect_category(&di.file_name, &a.settings);
+                        di.category = cat.clone();
+                        let dir = a.settings.dir_for_category(&cat);
+                        set_window_text(di.rem_dir_edit, &dir.to_string_lossy());
+                        set_window_text(di.save_edit, &dir.join(&di.file_name).to_string_lossy());
+                        set_window_text(di.rem_check, &format!("Remember this path for \"{cat}\" category"));
+                        let cats = a.settings.all_categories();
+                        if let Some(idx) = cats.iter().position(|x| x == &cat) {
+                            SendMessageW(di.cat_combo, CB_SETCURSEL, idx, 0);
+                        }
+                        let ic = a.icons.file_48(file_icon_kind_for(&di.file_name));
+                        SendMessageW(di.icon_ctrl, STM_SETICON, ic as usize, 0);
+                    }
+                    let mut ptxt = format!(
+                        "Resume capability: {}\r\n",
+                        if di.resume_capable { "Yes" } else { "No" }
+                    );
+                    for (k, v) in &di.headers_preview {
+                        ptxt.push_str(&format!("{k}: {v}\r\n"));
+                    }
+                    set_window_text(di.preview_box, &ptxt);
+                }
+                Err(err) => {
+                    di.probe_error = Some(err.clone());
+                    set_window_text(di.size_label, "Unknown");
+                    set_window_text(di.preview_box, &format!("Note: {err}"));
+                }
+            }
+        });
+    }
+}
+
+unsafe extern "system" fn download_info_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_CTLCOLORSTATIC => {
+            let hdc = wparam as HDC;
+            SetBkColor(hdc, rgb(240, 240, 240));
+            SetTextColor(hdc, rgb(20, 20, 20));
+            APP.with(|c| c.borrow().as_ref().map(|a| a.brush_bg as LRESULT).unwrap_or(0))
+        }
+        WM_COMMAND => {
+            let id = wparam & 0xFFFF;
+            let code = (wparam >> 16) & 0xFFFF;
+            if id == IDC_DI_CAT && code == CBN_SELCHANGE as usize {
+                APP.with(|c| {
+                    let mut opt = c.borrow_mut();
+                    let a = opt.as_mut().unwrap();
+                    if let Some(di) = a.download_info.as_mut() {
+                        let idx = SendMessageW(di.cat_combo, CB_GETCURSEL, 0, 0) as usize;
+                        let cats = a.settings.all_categories();
+                        if let Some(cat) = cats.get(idx) {
+                            di.category = cat.clone();
+                            let dir = a.settings.dir_for_category(cat);
+                            let fname = PathBuf::from(get_window_text(di.save_edit))
+                                .file_name()
+                                .map(|s| s.to_string_lossy().to_string())
+                                .unwrap_or_else(|| di.file_name.clone());
+                            set_window_text(di.rem_dir_edit, &dir.to_string_lossy());
+                            set_window_text(di.save_edit, &dir.join(fname).to_string_lossy());
+                            set_window_text(di.rem_check, &format!("Remember this path for \"{cat}\" category"));
+                        }
+                    }
+                });
+            } else if id == IDC_DI_REM_CHK {
+                APP.with(|c| {
+                    if let Some(di) = c.borrow().as_ref().and_then(|a| a.download_info.as_ref()) {
+                        let chk = SendMessageW(di.rem_check, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
+                        EnableWindow(di.rem_dir_edit, if chk { 1 } else { 0 });
+                    }
+                });
+            } else if id == IDC_DI_BROWSE {
+                let (cur_path, fname) = APP.with(|c| {
+                    let opt = c.borrow();
+                    let di = opt.as_ref().unwrap().download_info.as_ref().unwrap();
+                    (PathBuf::from(get_window_text(di.save_edit)), di.file_name.clone())
+                });
+                let mut picker = rfd::FileDialog::new();
+                if let Some(parent) = cur_path.parent() {
+                    picker = picker.set_directory(parent);
+                }
+                picker = picker.set_file_name(&fname);
+                if let Some(path) = picker.save_file() {
+                    APP.with(|c| {
+                        let mut opt = c.borrow_mut();
+                        if let Some(di) = opt.as_mut().unwrap().download_info.as_mut() {
+                            set_window_text(di.save_edit, &path.to_string_lossy());
+                            if let Some(p) = path.parent() {
+                                set_window_text(di.rem_dir_edit, &p.to_string_lossy());
+                            }
+                            if let Some(n) = path.file_name() {
+                                di.file_name = n.to_string_lossy().to_string();
+                            }
+                        }
+                    });
+                }
+            } else if id == IDC_DI_PREVIEW {
+                APP.with(|c| {
+                    if let Some(di) = c.borrow_mut().as_mut().unwrap().download_info.as_mut() {
+                        di.show_preview = !di.show_preview;
+                        let new_h = if di.show_preview { 410 } else { 286 };
+                        ShowWindow(di.preview_box, if di.show_preview { SW_SHOW } else { SW_HIDE });
+                        SetWindowPos(hwnd, null_mut(), 0, 0, 568, new_h, SWP_NOMOVE | SWP_NOZORDER);
+                    }
+                });
+            } else if id == IDC_DI_START || id == IDC_DI_LATER {
+                let start_now = id == IDC_DI_START;
+                let created_id = APP.with(|c| {
+                    let mut opt = c.borrow_mut();
+                    let a = opt.as_mut().unwrap();
+                    let di = a.download_info.take()?;
+                    let rem = SendMessageW(di.rem_check, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
+                    let rem_dir = get_window_text(di.rem_dir_edit);
+                    if rem && !rem_dir.trim().is_empty() {
+                        a.settings
+                            .save_to
+                            .category_dirs
+                            .insert(di.category.clone(), PathBuf::from(rem_dir.trim()));
+                        a.settings
+                            .save_to
+                            .remember_category_paths
+                            .insert(di.category.clone(), true);
+                        a.sync_settings();
+                    }
+                    let url = get_window_text(di.url_edit);
+                    let save_path = PathBuf::from(get_window_text(di.save_edit));
+                    let fname = save_path
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(di.file_name);
+                    let desc = get_window_text(di.desc_edit);
+                    let item = a.create_download_item(
+                        url,
+                        di.final_url,
+                        fname,
+                        save_path,
+                        di.category,
+                        desc,
+                        di.content_length,
+                        di.resume_capable,
+                        di.referer,
+                        di.user_agent,
+                        di.cookies,
+                        di.auth_user,
+                        di.auth_pass,
+                        start_now,
+                    );
+                    Some(item.id)
+                });
+                DestroyWindow(hwnd);
+                refresh_main_list();
+                if start_now {
+                    if let Some(new_id) = created_id {
+                        open_progress_window(new_id);
+                    }
+                }
+            } else if id == IDC_DI_CANCEL {
+                SendMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+            0
+        }
+        WM_CLOSE => {
+            APP.with(|c| {
+                if let Some(a) = c.borrow_mut().as_mut() {
+                    a.download_info = None;
+                }
+            });
+            DestroyWindow(hwnd);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
