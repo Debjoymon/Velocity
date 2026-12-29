@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Velocity</title>
+  <style>
+    body {
+      font-family: "Segoe UI", sans-serif;
+      width: 220px;
+      margin: 0;
+      padding: 12px;
+      background: #f4f4f4;
+      color: #202020;
+    }
+    h3 {
+      margin: 0 0 8px 0;
+      font-size: 14px;
+    }
+    .status {
+      font-size: 12px;
+      margin-bottom: 10px;
+    }
+    .ok { color: #107c10; font-weight: 600; }
+    .off { color: #b03030; font-weight: 600; }
+    label {
+      font-size: 12.5px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <h3>Velocity Download Manager</h3>
+  <div class="status">Status: <span id="status" class="off">Checking...</span></div>
+  <label>
+    <input type="checkbox" id="toggle" checked />
+    Catch browser downloads
+  </label>
+  <script src="popup.js"></script>
+</body>
+</html>

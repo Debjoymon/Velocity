@@ -1,0 +1,1401 @@
+use crate::model::{
+    AppSettings, DownloadItem, DownloadStatus, DuplicateAction, SegmentProgress,
+    make_unique_path,
+};
+use chrono::Local;
+use futures_util::StreamExt;
+use percent_encoding::percent_decode_str;
+use reqwest::header::{
+    HeaderMap, HeaderValue, ACCEPT_RANGES, AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_LENGTH,
+    CONTENT_RANGE, CONTENT_TYPE, COOKIE, RANGE, REFERER, USER_AGENT,
+};
+use reqwest::{Client, Proxy, StatusCode};
+use std::collections::{HashMap, VecDeque};
+use std::fs::{File, OpenOptions};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
+use url::Url;
+use uuid::Uuid;
+
+const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const MIN_SPLIT_SIZE: u64 = 262_144; // 256 KB
+const MIN_STEAL_REMAINING: u64 = 524_288; // 512 KB
+
+#[derive(Debug, Clone)]
+pub struct ExtraRequestHeaders {
+    pub referer: Option<String>,
+    pub user_agent: Option<String>,
+    pub cookies: Option<String>,
+    pub auth_user: Option<String>,
+    pub auth_pass: Option<String>,
+}
+
+impl Default for ExtraRequestHeaders {
+    fn default() -> Self {
+        Self {
+            referer: None,
+            user_agent: None,
+            cookies: None,
+            auth_user: None,
+            auth_pass: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ProbeResult {
+    pub final_url: String,
+    pub file_name: String,
+    pub content_length: Option<u64>,
+    pub resume_capable: bool,
+    pub content_type: Option<String>,
+    pub headers_preview: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlSignal {
+    Run,
+    Pause,
+    Cancel,
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveSnapshot {
+    pub status: DownloadStatus,
+    pub downloaded: u64,
+    pub total_size: Option<u64>,
+    pub resume_capable: bool,
+    pub transfer_rate_bps: f64,
+    pub eta_secs: Option<u64>,
+    pub segments: Vec<SegmentProgress>,
+    pub final_path: Option<PathBuf>,
+    pub completed_now: bool,
+    pub quota_delta_bytes: u64,
+}
+
+struct ActiveTask {
+    control_tx: watch::Sender<ControlSignal>,
+    speed_limit_kbps: Arc<AtomicU64>,
+    snapshot: Arc<Mutex<LiveSnapshot>>,
+    finished: Arc<AtomicBool>,
+}
+
+#[derive(Clone)]
+pub struct DownloadManager {
+    runtime: tokio::runtime::Handle,
+    tasks: Arc<Mutex<HashMap<Uuid, ActiveTask>>>,
+}
+
+impl DownloadManager {
+    pub fn new(runtime: tokio::runtime::Handle) -> Self {
+        Self {
+            runtime,
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn is_running(&self, id: Uuid) -> bool {
+        let map = self.tasks.lock().unwrap();
+        if let Some(t) = map.get(&id) {
+            !t.finished.load(Ordering::Relaxed)
+        } else {
+            false
+        }
+    }
+
+    pub fn set_speed_limit(&self, id: Uuid, enabled: bool, max_kb_per_sec: u64) {
+        let map = self.tasks.lock().unwrap();
+        if let Some(t) = map.get(&id) {
+            let val = if enabled { max_kb_per_sec } else { 0 };
+            t.speed_limit_kbps.store(val, Ordering::Relaxed);
+        }
+    }
+
+    pub fn pause(&self, id: Uuid) {
+        let map = self.tasks.lock().unwrap();
+        if let Some(t) = map.get(&id) {
+            let _ = t.control_tx.send(ControlSignal::Pause);
+        }
+    }
+
+    pub fn cancel(&self, id: Uuid) {
+        let map = self.tasks.lock().unwrap();
+        if let Some(t) = map.get(&id) {
+            let _ = t.control_tx.send(ControlSignal::Cancel);
+        }
+    }
+
+    pub fn poll_snapshots(&self) -> Vec<(Uuid, LiveSnapshot, bool)> {
+        let mut out = Vec::new();
+        let mut finished_ids = Vec::new();
+        let mut map = self.tasks.lock().unwrap();
+        for (id, task) in map.iter() {
+            let is_fin = task.finished.load(Ordering::Relaxed);
+            let mut snap = task.snapshot.lock().unwrap();
+            let snapshot_clone = snap.clone();
+            snap.completed_now = false;
+            snap.quota_delta_bytes = 0;
+            drop(snap);
+            out.push((*id, snapshot_clone, is_fin));
+            if is_fin {
+                finished_ids.push(*id);
+            }
+        }
+        for id in finished_ids {
+            map.remove(&id);
+        }
+        out
+    }
+
+    pub fn start_or_resume(&self, item: DownloadItem, settings: AppSettings) {
+        if self.is_running(item.id) {
+            return;
+        }
+
+        let (control_tx, control_rx) = watch::channel(ControlSignal::Run);
+        let init_limit = if item.speed_limit.enabled {
+            item.speed_limit.max_kb_per_sec
+        } else {
+            0
+        };
+        let speed_limit_kbps = Arc::new(AtomicU64::new(init_limit));
+        let finished = Arc::new(AtomicBool::new(false));
+        let snapshot = Arc::new(Mutex::new(LiveSnapshot {
+            status: DownloadStatus::Connecting,
+            downloaded: item.downloaded,
+            total_size: item.total_size,
+            resume_capable: item.resume_capable,
+            transfer_rate_bps: 0.0,
+            eta_secs: None,
+            segments: item.segments.clone(),
+            final_path: None,
+            completed_now: false,
+            quota_delta_bytes: 0,
+        }));
+
+        {
+            let mut map = self.tasks.lock().unwrap();
+            map.insert(
+                item.id,
+                ActiveTask {
+                    control_tx,
+                    speed_limit_kbps: speed_limit_kbps.clone(),
+                    snapshot: snapshot.clone(),
+                    finished: finished.clone(),
+                },
+            );
+        }
+
+        self.runtime.spawn(async move {
+            let res = run_download_job(
+                item,
+                settings,
+                control_rx,
+                speed_limit_kbps,
+                snapshot.clone(),
+            )
+            .await;
+
+            if let Err(err) = res {
+                let mut snap = snapshot.lock().unwrap();
+                if matches!(snap.status, DownloadStatus::Downloading | DownloadStatus::Connecting) {
+                    snap.status = DownloadStatus::Error(err);
+                    snap.transfer_rate_bps = 0.0;
+                    snap.eta_secs = None;
+                }
+            }
+            finished.store(true, Ordering::Relaxed);
+        });
+    }
+}
+
+pub fn build_client(settings: &AppSettings) -> Result<Client, String> {
+    let mut builder = Client::builder()
+        .redirect(reqwest::redirect::Policy::limited(15))
+        .connect_timeout(Duration::from_secs(20))
+        .pool_max_idle_per_host(32)
+        .tcp_nodelay(true);
+
+    if settings.proxy.enabled && !settings.proxy.proxy_url.trim().is_empty() {
+        let mut proxy = Proxy::all(settings.proxy.proxy_url.trim())
+            .map_err(|e| format!("Invalid proxy URL: {e}"))?;
+        if !settings.proxy.username.is_empty() {
+            proxy = proxy.basic_auth(&settings.proxy.username, &settings.proxy.password);
+        }
+        builder = builder.proxy(proxy);
+    }
+
+    builder
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))
+}
+
+fn build_headers(
+    url_str: &str,
+    settings: &AppSettings,
+    extra: &ExtraRequestHeaders,
+) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    let ua = extra
+        .user_agent
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_USER_AGENT);
+    if let Ok(v) = HeaderValue::from_str(ua) {
+        headers.insert(USER_AGENT, v);
+    }
+    if let Some(ref_val) = extra.referer.as_deref().filter(|s| !s.is_empty()) {
+        if let Ok(v) = HeaderValue::from_str(ref_val) {
+            headers.insert(REFERER, v);
+        }
+    }
+    if let Some(cookie_val) = extra.cookies.as_deref().filter(|s| !s.is_empty()) {
+        if let Ok(v) = HeaderValue::from_str(cookie_val) {
+            headers.insert(COOKIE, v);
+        }
+    }
+
+    // Auth header: explicit or from Site Logins
+    let mut auth_pair: Option<(String, String)> = None;
+    if let Some(user) = extra.auth_user.as_deref().filter(|s| !s.is_empty()) {
+        auth_pair = Some((user.to_string(), extra.auth_pass.clone().unwrap_or_default()));
+    } else if let Ok(parsed) = Url::parse(url_str) {
+        if let Some(host) = parsed.host_str() {
+            let h_low = host.to_ascii_lowercase();
+            for login in &settings.site_logins {
+                let pat = login.site.trim().to_ascii_lowercase();
+                if !pat.is_empty() && (h_low == pat || h_low.ends_with(&format!(".{pat}")) || h_low.contains(&pat)) {
+                    auth_pair = Some((login.username.clone(), login.password.clone()));
+                    break;
+                }
+            }
+        }
+    }
+    if let Some((u, p)) = auth_pair {
+        use std::fmt::Write;
+        let raw = format!("{u}:{p}");
+        let mut enc = String::new();
+        let _ = write!(&mut enc, "Basic {}", base64_encode(raw.as_bytes()));
+        if let Ok(v) = HeaderValue::from_str(&enc) {
+            headers.insert(AUTHORIZATION, v);
+        }
+    }
+
+    headers
+}
+
+pub async fn probe_url(
+    url_str: String,
+    settings: AppSettings,
+    extra: ExtraRequestHeaders,
+) -> Result<ProbeResult, String> {
+    let client = build_client(&settings)?;
+    let headers = build_headers(&url_str, &settings, &extra);
+
+    let mut final_url = url_str.clone();
+    let mut content_length: Option<u64> = None;
+    let mut resume_capable = false;
+    let mut content_disposition: Option<String> = None;
+    let mut content_type: Option<String> = None;
+    let mut preview = Vec::new();
+
+    if let Ok(resp) = client.head(&url_str).headers(headers.clone()).send().await {
+        if resp.status().is_success() {
+            final_url = resp.url().to_string();
+            content_length = resp
+                .headers()
+                .get(CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok());
+            resume_capable = resp
+                .headers()
+                .get(ACCEPT_RANGES)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_ascii_lowercase().contains("bytes"))
+                .unwrap_or(false);
+            content_disposition = resp
+                .headers()
+                .get(CONTENT_DISPOSITION)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string());
+            content_type = resp
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string());
+            for (k, v) in resp.headers().iter().take(12) {
+                if let Ok(val) = v.to_str() {
+                    preview.push((k.to_string(), val.to_string()));
+                }
+            }
+        }
+    }
+
+    // Fallback to ranged GET bytes=0-0 if HEAD didn't give complete info
+    if content_length.is_none() || !resume_capable || content_disposition.is_none() {
+        let mut range_headers = headers;
+        range_headers.insert(RANGE, HeaderValue::from_static("bytes=0-0"));
+        let resp = client
+            .get(&final_url)
+            .headers(range_headers)
+            .send()
+            .await
+            .map_err(|e| format!("Failed to reach URL: {e}"))?;
+
+        final_url = resp.url().to_string();
+        let status = resp.status();
+        if status == StatusCode::PARTIAL_CONTENT {
+            resume_capable = true;
+            if let Some(cr) = resp
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+            {
+                if let Some(total) = parse_content_range_total(cr) {
+                    content_length = Some(total);
+                }
+            }
+        } else if status.is_success() {
+            if content_length.is_none() {
+                content_length = resp
+                    .headers()
+                    .get(CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok());
+            }
+            if !resume_capable {
+                resume_capable = resp
+                    .headers()
+                    .get(ACCEPT_RANGES)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.to_ascii_lowercase().contains("bytes"))
+                    .unwrap_or(false);
+            }
+        } else if content_length.is_none() {
+            return Err(format!("Server returned HTTP {}", status.as_u16()));
+        }
+
+        if content_disposition.is_none() {
+            content_disposition = resp
+                .headers()
+                .get(CONTENT_DISPOSITION)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string());
+        }
+        if content_type.is_none() {
+            content_type = resp
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string());
+        }
+        if preview.is_empty() {
+            for (k, v) in resp.headers().iter().take(12) {
+                if let Ok(val) = v.to_str() {
+                    preview.push((k.to_string(), val.to_string()));
+                }
+            }
+        }
+    }
+
+    let file_name = extract_filename(content_disposition.as_deref(), &final_url);
+
+    Ok(ProbeResult {
+        final_url,
+        file_name,
+        content_length,
+        resume_capable,
+        content_type,
+        headers_preview: preview,
+    })
+}
+
+pub fn parse_content_range_total(header_val: &str) -> Option<u64> {
+    let slash_part = header_val.split('/').nth(1)?.trim();
+    if slash_part == "*" {
+        return None;
+    }
+    slash_part.parse::<u64>().ok()
+}
+
+pub fn extract_filename(content_disposition: Option<&str>, url_str: &str) -> String {
+    if let Some(cd) = content_disposition {
+        if let Some(name) = parse_content_disposition(cd) {
+            let cleaned = sanitize_filename(&name);
+            if !cleaned.is_empty() {
+                return cleaned;
+            }
+        }
+    }
+
+    if let Ok(parsed) = Url::parse(url_str) {
+        if let Some(seg) = parsed.path_segments().and_then(|s| s.last()) {
+            let decoded = percent_decode_str(seg).decode_utf8_lossy().to_string();
+            let cleaned = sanitize_filename(&decoded);
+            if !cleaned.is_empty() {
+                return cleaned;
+            }
+        }
+    }
+
+    "download.bin".to_string()
+}
+
+pub fn parse_content_disposition(cd: &str) -> Option<String> {
+    // Prefer RFC 5987 filename*=UTF-8''...
+    for part in cd.split(';') {
+        let trimmed = part.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("filename*=") {
+            let val = trimmed["filename*=".len()..].trim().trim_matches('"');
+            let encoded = if let Some(idx) = val.find("''") {
+                &val[idx + 2..]
+            } else {
+                val
+            };
+            let decoded = percent_decode_str(encoded).decode_utf8_lossy().to_string();
+            if !decoded.trim().is_empty() {
+                return Some(decoded.trim().to_string());
+            }
+        }
+    }
+    for part in cd.split(';') {
+        let trimmed = part.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("filename=") {
+            let val = trimmed["filename=".len()..].trim().trim_matches('"');
+            let decoded = percent_decode_str(val).decode_utf8_lossy().to_string();
+            if !decoded.trim().is_empty() {
+                return Some(decoded.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn sanitize_filename(name: &str) -> String {
+    let stripped = name
+        .replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_")
+        .trim()
+        .trim_matches('.')
+        .to_string();
+    stripped
+}
+
+pub fn create_initial_segments(total_size: u64, num_conn: usize) -> Vec<SegmentProgress> {
+    if total_size == 0 {
+        return vec![];
+    }
+    let n = num_conn.max(1).min(total_size as usize);
+    let base = total_size / n as u64;
+    let rem = total_size % n as u64;
+    let mut segs = Vec::with_capacity(n);
+    let mut cursor = 0u64;
+    for i in 0..n {
+        let len = base + if (i as u64) < rem { 1 } else { 0 };
+        let end = cursor + len - 1;
+        segs.push(SegmentProgress {
+            id: i + 1,
+            start: cursor,
+            end,
+            downloaded: 0,
+            info: "Connecting...".to_string(),
+        });
+        cursor = end + 1;
+    }
+    segs
+}
+
+/// Attempts dynamic work-stealing from the segment with the largest remaining byte range.
+pub fn steal_segment(segments: &mut Vec<SegmentProgress>) -> Option<usize> {
+    let mut best_idx: Option<usize> = None;
+    let mut best_remaining: u64 = 0;
+
+    for (idx, seg) in segments.iter().enumerate() {
+        let total = seg.len();
+        if seg.downloaded >= total {
+            continue;
+        }
+        let rem = total - seg.downloaded;
+        if rem >= MIN_STEAL_REMAINING * 2 && rem > best_remaining {
+            best_remaining = rem;
+            best_idx = Some(idx);
+        }
+    }
+
+    let victim_idx = best_idx?;
+    let victim = &mut segments[victim_idx];
+    let current_pos = victim.start + victim.downloaded;
+    let remaining = victim.end - current_pos + 1;
+    let mid = current_pos + remaining / 2;
+    let new_start = mid;
+    let new_end = victim.end;
+    victim.end = mid - 1;
+
+    let new_id = segments.len() + 1;
+    segments.push(SegmentProgress {
+        id: new_id,
+        start: new_start,
+        end: new_end,
+        downloaded: 0,
+        info: "Connecting...".to_string(),
+    });
+    Some(segments.len() - 1)
+}
+
+#[derive(Clone)]
+struct SharedThrottle {
+    limit_kbps: Arc<AtomicU64>,
+    state: Arc<Mutex<(Instant, u64)>>,
+}
+
+impl SharedThrottle {
+    fn new(limit_kbps: Arc<AtomicU64>) -> Self {
+        Self {
+            limit_kbps,
+            state: Arc::new(Mutex::new((Instant::now(), 0))),
+        }
+    }
+
+    async fn consume(&self, bytes: u64) {
+        let kb = self.limit_kbps.load(Ordering::Relaxed);
+        if kb == 0 {
+            return;
+        }
+        let bps = kb * 1024;
+        let sleep_dur = {
+            let mut guard = self.state.lock().unwrap();
+            let now = Instant::now();
+            if now.duration_since(guard.0) >= Duration::from_secs(1) {
+                guard.0 = now;
+                guard.1 = 0;
+            }
+            guard.1 += bytes;
+            if guard.1 > bps {
+                let over = guard.1 - bps;
+                let secs = over as f64 / bps as f64;
+                Some(Duration::from_secs_f64(secs.min(0.5)))
+            } else {
+                None
+            }
+        };
+        if let Some(d) = sleep_dur {
+            tokio::time::sleep(d).await;
+        }
+    }
+}
+
+#[cfg(windows)]
+fn write_at_offset(file: &File, offset: u64, mut data: &[u8]) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    let mut pos = offset;
+    while !data.is_empty() {
+        let written = file.seek_write(data, pos)?;
+        if written == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "failed to write bytes",
+            ));
+        }
+        pos += written as u64;
+        data = &data[written..];
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_at_offset(file: &File, offset: u64, mut data: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let mut pos = offset;
+    while !data.is_empty() {
+        let written = file.write_at(data, pos)?;
+        if written == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "failed to write bytes",
+            ));
+        }
+        pos += written as u64;
+        data = &data[written..];
+    }
+    Ok(())
+}
+
+async fn run_download_job(
+    item: DownloadItem,
+    settings: AppSettings,
+    control_rx: watch::Receiver<ControlSignal>,
+    speed_limit_kbps: Arc<AtomicU64>,
+    snapshot: Arc<Mutex<LiveSnapshot>>,
+) -> Result<(), String> {
+    let client = build_client(&settings)?;
+    let extra = ExtraRequestHeaders {
+        referer: item.referer.clone(),
+        user_agent: item.user_agent.clone(),
+        cookies: item.cookies.clone(),
+        auth_user: item.auth_user.clone(),
+        auth_pass: item.auth_pass.clone(),
+    };
+    let headers = build_headers(&item.url, &settings, &extra);
+
+    // Ensure metadata is fresh if total_size is unknown or resuming
+    let mut target_url = item.final_url.clone().unwrap_or_else(|| item.url.clone());
+    let mut total_size = item.total_size;
+    let mut resume_capable = item.resume_capable;
+
+    if total_size.is_none() || item.segments.is_empty() {
+        if let Ok(probe) = probe_url(target_url.clone(), settings.clone(), extra.clone()).await {
+            target_url = probe.final_url;
+            if total_size.is_none() {
+                total_size = probe.content_length;
+            }
+            resume_capable = probe.resume_capable;
+        }
+    }
+
+    if let Some(parent) = item.save_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Cannot create folder: {e}"))?;
+    }
+
+    let part_path = item.part_path();
+    let host = Url::parse(&target_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|s| s.to_string()));
+    let max_conn = settings.max_connections_for_host(host.as_deref()) as usize;
+
+    let use_parallel = resume_capable
+        && matches!(total_size, Some(sz) if sz >= MIN_SPLIT_SIZE)
+        && max_conn > 1;
+
+    // Prepare quota checking
+    let quota_enabled = settings.connection.download_limits_enabled;
+    let quota_limit_bytes = settings.connection.limit_mb.saturating_mul(1024 * 1024);
+    let initial_quota_used = settings.quota_used_bytes(Local::now().timestamp());
+    let session_bytes = Arc::new(AtomicU64::new(0));
+    let throttle = SharedThrottle::new(speed_limit_kbps);
+
+    if !use_parallel {
+        // Single-connection streaming download (works for unknown size / non-resumable servers)
+        {
+            let mut snap = snapshot.lock().unwrap();
+            snap.status = DownloadStatus::Downloading;
+            snap.total_size = total_size;
+            snap.resume_capable = resume_capable;
+            snap.segments = vec![SegmentProgress {
+                id: 1,
+                start: 0,
+                end: total_size.map(|s| s.saturating_sub(1)).unwrap_or(0),
+                downloaded: 0,
+                info: "Connecting...".to_string(),
+            }];
+        }
+
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&part_path)
+            .map_err(|e| format!("Cannot open file: {e}"))?;
+        let file = Arc::new(file);
+
+        let resp = client
+            .get(&target_url)
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| format!("Connection failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("HTTP {}", resp.status().as_u16()));
+        }
+        if total_size.is_none() {
+            total_size = resp.content_length();
+            let mut snap = snapshot.lock().unwrap();
+            snap.total_size = total_size;
+            if let (Some(sz), Some(seg)) = (total_size, snap.segments.first_mut()) {
+                seg.end = sz.saturating_sub(1);
+            }
+        }
+        {
+            let mut snap = snapshot.lock().unwrap();
+            if let Some(seg) = snap.segments.first_mut() {
+                seg.info = "Receiving data...".to_string();
+            }
+        }
+
+        let mut stream = resp.bytes_stream();
+        let mut downloaded: u64 = 0;
+        let mut samples: VecDeque<(Instant, u64)> = VecDeque::new();
+        let mut last_tick = Instant::now();
+        let mut last_quota_flush: u64 = 0;
+
+        loop {
+            let sig = *control_rx.borrow();
+            if sig == ControlSignal::Pause {
+                let mut snap = snapshot.lock().unwrap();
+                snap.status = DownloadStatus::Paused;
+                snap.transfer_rate_bps = 0.0;
+                snap.eta_secs = None;
+                if let Some(seg) = snap.segments.first_mut() {
+                    seg.info = "Paused".to_string();
+                }
+                return Ok(());
+            }
+            if sig == ControlSignal::Cancel {
+                drop(file);
+                let _ = std::fs::remove_file(&part_path);
+                let mut snap = snapshot.lock().unwrap();
+                snap.status = DownloadStatus::Paused;
+                snap.transfer_rate_bps = 0.0;
+                return Ok(());
+            }
+
+            if quota_enabled
+                && initial_quota_used + session_bytes.load(Ordering::Relaxed) >= quota_limit_bytes
+            {
+                let mut snap = snapshot.lock().unwrap();
+                snap.status = DownloadStatus::Paused;
+                snap.transfer_rate_bps = 0.0;
+                if let Some(seg) = snap.segments.first_mut() {
+                    seg.info = "Download limit reached".to_string();
+                }
+                return Ok(());
+            }
+
+            match stream.next().await {
+                Some(Ok(chunk)) => {
+                    let len = chunk.len() as u64;
+                    write_at_offset(&file, downloaded, &chunk)
+                        .map_err(|e| format!("Disk write error: {e}"))?;
+                    downloaded += len;
+                    session_bytes.fetch_add(len, Ordering::Relaxed);
+                    throttle.consume(len).await;
+
+                    let now = Instant::now();
+                    if now.duration_since(last_tick) >= Duration::from_millis(100) {
+                        samples.push_back((now, downloaded));
+                        while let Some((t, _)) = samples.front() {
+                            if now.duration_since(*t) > Duration::from_secs(2) {
+                                samples.pop_front();
+                            } else {
+                                break;
+                            }
+                        }
+                        let rate = compute_rate(&samples);
+                        let eta = total_size.and_then(|sz| {
+                            if rate > 1.0 && sz > downloaded {
+                                Some(((sz - downloaded) as f64 / rate) as u64)
+                            } else {
+                                None
+                            }
+                        });
+                        let total_sess = session_bytes.load(Ordering::Relaxed);
+                        let q_delta = total_sess.saturating_sub(last_quota_flush);
+                        last_quota_flush = total_sess;
+
+                        let mut snap = snapshot.lock().unwrap();
+                        snap.downloaded = downloaded;
+                        snap.transfer_rate_bps = rate;
+                        snap.eta_secs = eta;
+                        snap.quota_delta_bytes += q_delta;
+                        if let Some(seg) = snap.segments.first_mut() {
+                            seg.downloaded = downloaded;
+                            seg.info = "Receiving data...".to_string();
+                        }
+                        last_tick = now;
+                    }
+                }
+                Some(Err(e)) => return Err(format!("Stream error: {e}")),
+                None => break,
+            }
+        }
+
+        let _ = file.sync_data();
+        drop(file);
+
+        let final_path = finalize_part_file(&part_path, &item.save_path, settings.downloads.duplicate_action)?;
+        let total_sess = session_bytes.load(Ordering::Relaxed);
+        let q_delta = total_sess.saturating_sub(last_quota_flush);
+        let mut snap = snapshot.lock().unwrap();
+        snap.downloaded = downloaded;
+        snap.total_size = Some(downloaded);
+        snap.status = DownloadStatus::Complete;
+        snap.transfer_rate_bps = 0.0;
+        snap.eta_secs = None;
+        snap.final_path = Some(final_path);
+        snap.completed_now = true;
+        snap.quota_delta_bytes += q_delta;
+        if let Some(seg) = snap.segments.first_mut() {
+            seg.downloaded = downloaded;
+            seg.info = "Completed".to_string();
+        }
+        return Ok(());
+    }
+
+    // Multi-connection segmented parallel download with dynamic work-stealing
+    let total = total_size.unwrap();
+    let initial_segments = if !item.segments.is_empty() && part_path.exists() {
+        let mut segs = item.segments.clone();
+        for seg in &mut segs {
+            if !seg.is_complete() {
+                seg.info = "Connecting...".to_string();
+            }
+        }
+        segs
+    } else {
+        create_initial_segments(total, max_conn)
+    };
+
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&part_path)
+        .map_err(|e| format!("Cannot open part file: {e}"))?;
+    file.set_len(total)
+        .map_err(|e| format!("Cannot preallocate file: {e}"))?;
+    let file = Arc::new(file);
+
+    let segs_shared = Arc::new(Mutex::new(initial_segments.clone()));
+    let error_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let active_workers = Arc::new(AtomicU64::new(0));
+    let worker_count = max_conn.min(initial_segments.len()).max(1);
+
+    {
+        let mut snap = snapshot.lock().unwrap();
+        snap.status = DownloadStatus::Downloading;
+        snap.total_size = Some(total);
+        snap.resume_capable = true;
+        snap.segments = initial_segments;
+    }
+
+    // Determine initial unassigned segment indices
+    let assigned = Arc::new(Mutex::new(Vec::<bool>::new()));
+    {
+        let s = segs_shared.lock().unwrap();
+        let mut a = assigned.lock().unwrap();
+        a.resize(s.len(), false);
+    }
+
+    let mut handles = Vec::new();
+    for _ in 0..worker_count {
+        let client_c = client.clone();
+        let url_c = target_url.clone();
+        let headers_c = headers.clone();
+        let file_c = file.clone();
+        let segs_c = segs_shared.clone();
+        let assigned_c = assigned.clone();
+        let ctrl_c = control_rx.clone();
+        let err_c = error_slot.clone();
+        let throttle_c = throttle.clone();
+        let sess_c = session_bytes.clone();
+        let workers_c = active_workers.clone();
+
+        let h = tokio::spawn(async move {
+            workers_c.fetch_add(1, Ordering::Relaxed);
+            loop {
+                if *ctrl_c.borrow() != ControlSignal::Run {
+                    break;
+                }
+                if err_c.lock().unwrap().is_some() {
+                    break;
+                }
+                if quota_enabled && initial_quota_used + sess_c.load(Ordering::Relaxed) >= quota_limit_bytes {
+                    break;
+                }
+
+                // Pick next unassigned incomplete segment, or dynamically steal half of the biggest active one
+                let seg_idx = {
+                    let mut segs = segs_c.lock().unwrap();
+                    let mut asg = assigned_c.lock().unwrap();
+                    if asg.len() < segs.len() {
+                        asg.resize(segs.len(), false);
+                    }
+                    let mut pick = None;
+                    for i in 0..segs.len() {
+                        if !asg[i] && !segs[i].is_complete() {
+                            asg[i] = true;
+                            pick = Some(i);
+                            break;
+                        }
+                    }
+                    if pick.is_none() {
+                        if let Some(stolen_idx) = steal_segment(&mut segs) {
+                            asg.resize(segs.len(), false);
+                            asg[stolen_idx] = true;
+                            pick = Some(stolen_idx);
+                        }
+                    }
+                    pick
+                };
+
+                let Some(idx) = seg_idx else {
+                    break;
+                };
+
+                let res = download_segment(
+                    idx,
+                    &client_c,
+                    &url_c,
+                    &headers_c,
+                    &file_c,
+                    &segs_c,
+                    &ctrl_c,
+                    &throttle_c,
+                    &sess_c,
+                    quota_enabled,
+                    quota_limit_bytes,
+                    initial_quota_used,
+                )
+                .await;
+
+                if let Err(e) = res {
+                    let mut segs = segs_c.lock().unwrap();
+                    if let Some(s) = segs.get_mut(idx) {
+                        s.info = format!("Error: {e}");
+                    }
+                    let mut err_guard = err_c.lock().unwrap();
+                    if err_guard.is_none() {
+                        *err_guard = Some(e);
+                    }
+                    break;
+                }
+            }
+            workers_c.fetch_sub(1, Ordering::Relaxed);
+        });
+        handles.push(h);
+    }
+
+    // Telemetry loop ticks every 100ms
+    let mut samples: VecDeque<(Instant, u64)> = VecDeque::new();
+    let mut last_quota_flush: u64 = 0;
+
+    loop {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let now = Instant::now();
+        let segs_copy = segs_shared.lock().unwrap().clone();
+        let dl: u64 = segs_copy.iter().map(|s| s.downloaded).sum();
+
+        samples.push_back((now, dl));
+        while let Some((t, _)) = samples.front() {
+            if now.duration_since(*t) > Duration::from_secs(2) {
+                samples.pop_front();
+            } else {
+                break;
+            }
+        }
+        let rate = compute_rate(&samples);
+        let eta = if rate > 1.0 && total > dl {
+            Some(((total - dl) as f64 / rate) as u64)
+        } else {
+            None
+        };
+
+        let total_sess = session_bytes.load(Ordering::Relaxed);
+        let q_delta = total_sess.saturating_sub(last_quota_flush);
+        last_quota_flush = total_sess;
+
+        {
+            let mut snap = snapshot.lock().unwrap();
+            snap.downloaded = dl;
+            snap.transfer_rate_bps = rate;
+            snap.eta_secs = eta;
+            snap.segments = segs_copy;
+            snap.quota_delta_bytes += q_delta;
+        }
+
+        if handles.iter().all(|h| h.is_finished()) {
+            break;
+        }
+    }
+
+    for h in handles {
+        let _ = h.await;
+    }
+
+    let final_segs = segs_shared.lock().unwrap().clone();
+    let final_dl: u64 = final_segs.iter().map(|s| s.downloaded).sum();
+    let sig = *control_rx.borrow();
+    let err_opt = error_slot.lock().unwrap().clone();
+
+    if sig == ControlSignal::Cancel {
+        drop(file);
+        let _ = std::fs::remove_file(&part_path);
+        let mut snap = snapshot.lock().unwrap();
+        snap.status = DownloadStatus::Paused;
+        snap.transfer_rate_bps = 0.0;
+        snap.eta_secs = None;
+        snap.segments = final_segs;
+        return Ok(());
+    }
+
+    if sig == ControlSignal::Pause {
+        let _ = file.sync_data();
+        let mut snap = snapshot.lock().unwrap();
+        snap.status = DownloadStatus::Paused;
+        snap.downloaded = final_dl;
+        snap.transfer_rate_bps = 0.0;
+        snap.eta_secs = None;
+        snap.segments = final_segs
+            .into_iter()
+            .map(|mut s| {
+                if !s.is_complete() {
+                    s.info = "Paused".to_string();
+                }
+                s
+            })
+            .collect();
+        return Ok(());
+    }
+
+    if quota_enabled
+        && initial_quota_used + session_bytes.load(Ordering::Relaxed) >= quota_limit_bytes
+        && !final_segs.iter().all(|s| s.is_complete())
+    {
+        let _ = file.sync_data();
+        let mut snap = snapshot.lock().unwrap();
+        snap.status = DownloadStatus::Paused;
+        snap.downloaded = final_dl;
+        snap.transfer_rate_bps = 0.0;
+        snap.eta_secs = None;
+        snap.segments = final_segs;
+        return Ok(());
+    }
+
+    if let Some(err) = err_opt {
+        let _ = file.sync_data();
+        let mut snap = snapshot.lock().unwrap();
+        snap.status = DownloadStatus::Error(err);
+        snap.downloaded = final_dl;
+        snap.transfer_rate_bps = 0.0;
+        snap.eta_secs = None;
+        snap.segments = final_segs;
+        return Ok(());
+    }
+
+    if final_segs.iter().all(|s| s.is_complete()) {
+        let _ = file.sync_data();
+        drop(file);
+        let final_path =
+            finalize_part_file(&part_path, &item.save_path, settings.downloads.duplicate_action)?;
+        let mut snap = snapshot.lock().unwrap();
+        snap.downloaded = final_dl;
+        snap.status = DownloadStatus::Complete;
+        snap.transfer_rate_bps = 0.0;
+        snap.eta_secs = None;
+        snap.segments = final_segs
+            .into_iter()
+            .map(|mut s| {
+                s.info = "Completed".to_string();
+                s
+            })
+            .collect();
+        snap.final_path = Some(final_path);
+        snap.completed_now = true;
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_segment(
+    idx: usize,
+    client: &Client,
+    url_str: &str,
+    base_headers: &HeaderMap,
+    file: &Arc<File>,
+    segs_shared: &Arc<Mutex<Vec<SegmentProgress>>>,
+    control_rx: &watch::Receiver<ControlSignal>,
+    throttle: &SharedThrottle,
+    session_bytes: &Arc<AtomicU64>,
+    quota_enabled: bool,
+    quota_limit_bytes: u64,
+    initial_quota_used: u64,
+) -> Result<(), String> {
+    let mut attempt = 0u32;
+
+    loop {
+        if *control_rx.borrow() != ControlSignal::Run {
+            return Ok(());
+        }
+        if quota_enabled
+            && initial_quota_used + session_bytes.load(Ordering::Relaxed) >= quota_limit_bytes
+        {
+            let mut segs = segs_shared.lock().unwrap();
+            if let Some(s) = segs.get_mut(idx) {
+                s.info = "Download limit reached".to_string();
+            }
+            return Ok(());
+        }
+
+        let (req_start, req_end) = {
+            let mut segs = segs_shared.lock().unwrap();
+            let seg = &mut segs[idx];
+            let pos = seg.start + seg.downloaded;
+            if pos > seg.end {
+                seg.info = "Completed".to_string();
+                return Ok(());
+            }
+            seg.info = if attempt == 0 {
+                "Connecting...".to_string()
+            } else {
+                format!("Retrying ({attempt})...")
+            };
+            (pos, seg.end)
+        };
+
+        let mut hdrs = base_headers.clone();
+        let range_val = format!("bytes={req_start}-{req_end}");
+        if let Ok(v) = HeaderValue::from_str(&range_val) {
+            hdrs.insert(RANGE, v);
+        }
+
+        let resp = match client.get(url_str).headers(hdrs).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                attempt += 1;
+                if attempt > 5 {
+                    return Err(format!("Network error: {e}"));
+                }
+                tokio::time::sleep(Duration::from_millis(400 * attempt as u64)).await;
+                continue;
+            }
+        };
+
+        let status = resp.status();
+        if status != StatusCode::PARTIAL_CONTENT && !status.is_success() {
+            attempt += 1;
+            if attempt > 5 {
+                return Err(format!("HTTP {}", status.as_u16()));
+            }
+            tokio::time::sleep(Duration::from_millis(500 * attempt as u64)).await;
+            continue;
+        }
+
+        {
+            let mut segs = segs_shared.lock().unwrap();
+            if let Some(s) = segs.get_mut(idx) {
+                s.info = "Receiving data...".to_string();
+            }
+        }
+
+        let mut stream = resp.bytes_stream();
+        let mut cursor = req_start;
+        let mut transient_err: Option<String> = None;
+
+        while let Some(chunk_res) = stream.next().await {
+            if *control_rx.borrow() != ControlSignal::Run {
+                return Ok(());
+            }
+            if quota_enabled
+                && initial_quota_used + session_bytes.load(Ordering::Relaxed) >= quota_limit_bytes
+            {
+                let mut segs = segs_shared.lock().unwrap();
+                if let Some(s) = segs.get_mut(idx) {
+                    s.info = "Download limit reached".to_string();
+                }
+                return Ok(());
+            }
+
+            match chunk_res {
+                Ok(chunk) => {
+                    // Check dynamic end boundary (in case another worker stole our tail!)
+                    let seg_end = {
+                        let segs = segs_shared.lock().unwrap();
+                        segs[idx].end
+                    };
+                    if cursor > seg_end {
+                        let mut segs = segs_shared.lock().unwrap();
+                        segs[idx].info = "Completed".to_string();
+                        return Ok(());
+                    }
+                    let max_take = (seg_end - cursor + 1) as usize;
+                    let slice = if chunk.len() > max_take {
+                        &chunk[..max_take]
+                    } else {
+                        &chunk[..]
+                    };
+                    let take_len = slice.len() as u64;
+                    write_at_offset(file, cursor, slice)
+                        .map_err(|e| format!("Disk write error: {e}"))?;
+                    cursor += take_len;
+                    session_bytes.fetch_add(take_len, Ordering::Relaxed);
+
+                    let done = {
+                        let mut segs = segs_shared.lock().unwrap();
+                        let s = &mut segs[idx];
+                        s.downloaded = (cursor - s.start).min(s.len());
+                        if cursor > s.end {
+                            s.info = "Completed".to_string();
+                            true
+                        } else {
+                            false
+                        }
+                    };
+
+                    throttle.consume(take_len).await;
+                    if done {
+                        return Ok(());
+                    }
+                }
+                Err(e) => {
+                    transient_err = Some(e.to_string());
+                    break;
+                }
+            }
+        }
+
+        // Check if complete after stream ends
+        let remaining = {
+            let mut segs = segs_shared.lock().unwrap();
+            let s = &mut segs[idx];
+            if cursor > s.end || s.is_complete() {
+                s.info = "Completed".to_string();
+                0
+            } else {
+                s.len().saturating_sub(s.downloaded)
+            }
+        };
+        if remaining == 0 {
+            return Ok(());
+        }
+
+        attempt += 1;
+        if attempt > 5 {
+            return Err(transient_err.unwrap_or_else(|| "Connection closed early".to_string()));
+        }
+        tokio::time::sleep(Duration::from_millis(400 * attempt as u64)).await;
+    }
+}
+
+fn finalize_part_file(
+    part_path: &PathBuf,
+    save_path: &PathBuf,
+    dup_action: DuplicateAction,
+) -> Result<PathBuf, String> {
+    let target = match dup_action {
+        DuplicateAction::Overwrite => save_path.clone(),
+        DuplicateAction::AutoRename | DuplicateAction::Ask => make_unique_path(save_path),
+    };
+    if dup_action == DuplicateAction::Overwrite && target.exists() {
+        let _ = std::fs::remove_file(&target);
+    }
+    std::fs::rename(part_path, &target)
+        .map_err(|e| format!("Cannot finalize downloaded file: {e}"))?;
+    Ok(target)
+}
+
+fn compute_rate(samples: &VecDeque<(Instant, u64)>) -> f64 {
+    if samples.len() < 2 {
+        return 0.0;
+    }
+    let (t0, b0) = samples.front().unwrap();
+    let (t1, b1) = samples.back().unwrap();
+    let dt = t1.duration_since(*t0).as_secs_f64();
+    if dt <= 0.01 || b1 < b0 {
+        return 0.0;
+    }
+    (b1 - b0) as f64 / dt
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{detect_category, format_eta, format_rate, format_size, format_size_3dec};
+
+    #[test]
+    fn test_filename_extraction_ascii_and_bengali() {
+        let cd1 = r#"attachment; filename="3dicons-png-dynamic-1.0.0.zip""#;
+        assert_eq!(
+            extract_filename(Some(cd1), "https://example.com/file"),
+            "3dicons-png-dynamic-1.0.0.zip"
+        );
+
+        let cd_utf8 = "attachment; filename*=UTF-8''%E0%A6%AC%E0%A6%B0%E0%A6%A3%E0%A6%A1%E0%A6%BE%E0%A6%B2%E0%A6%BE.pdf";
+        assert_eq!(
+            extract_filename(Some(cd_utf8), "https://example.com/dl?id=1"),
+            "বরণডালা.pdf"
+        );
+
+        assert_eq!(
+            extract_filename(None, "https://pub-123.r2.dev/archive/test%20file.zip?token=abc"),
+            "test file.zip"
+        );
+    }
+
+    #[test]
+    fn test_category_detection() {
+        let settings = AppSettings::default();
+        assert_eq!(detect_category("3dicons.zip", &settings), "Compressed");
+        assert_eq!(detect_category("বরণডালা.pdf", &settings), "Documents");
+        assert_eq!(detect_category("song.mp3", &settings), "Music");
+        assert_eq!(detect_category("Claude Setup.exe", &settings), "Programs");
+        assert_eq!(detect_category("movie.mkv", &settings), "Video");
+        assert_eq!(detect_category("data.unknown", &settings), "General");
+    }
+
+    #[test]
+    fn test_segment_partitioning_and_work_stealing() {
+        let total = 16_000_000u64;
+        let mut segs = create_initial_segments(total, 16);
+        assert_eq!(segs.len(), 16);
+        assert_eq!(segs.first().unwrap().start, 0);
+        assert_eq!(segs.last().unwrap().end, total - 1);
+        let sum: u64 = segs.iter().map(|s| s.len()).sum();
+        assert_eq!(sum, total);
+
+        // Pretend segment 0 finished and segment 1 is still huge (2MB)
+        segs[0].downloaded = segs[0].len();
+        segs[1].start = 1_000_000;
+        segs[1].end = 2_999_999; // 2 MB
+        segs[1].downloaded = 0;
+
+        let stolen = steal_segment(&mut segs);
+        assert!(stolen.is_some());
+        let sum_after: u64 = segs.iter().map(|s| s.len()).sum();
+        assert_eq!(sum_after, total);
+    }
+
+    #[test]
+    fn test_formatting_helpers() {
+        assert_eq!(format_size(15 * 1024 * 1024), "15.00 MB");
+        assert_eq!(format_size_3dec(265_388 * 1024), "259.168 MB");
+        assert_eq!(format_rate(2_057_000.0), "1.962 MB/sec");
+        assert_eq!(format_eta(170), "2 min 50 sec");
+        assert_eq!(format_eta(48), "48 sec");
+        assert_eq!(format_eta(895), "14 min 55 sec");
+    }
+
+    #[test]
+    fn test_content_range_parser() {
+        assert_eq!(parse_content_range_total("bytes 0-0/1357200384"), Some(1357200384));
+        assert_eq!(parse_content_range_total("bytes 0-0/*"), None);
+    }
+}

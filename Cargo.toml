@@ -1,0 +1,37 @@
+[package]
+name = "velocity"
+version = "1.0.0"
+edition = "2021"
+authors = ["Debjoymon"]
+description = "Velocity - High-speed multi-connection download manager"
+
+[[bin]]
+name = "Velocity"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "fs", "io-util", "net"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "gzip", "brotli", "deflate", "cookies"] }
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+url = "2"
+rfd = "0.15"
+arboard = "3"
+directories = "5"
+open = "5"
+uuid = { version = "1", features = ["v4", "serde"] }
+percent-encoding = "2"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.52"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

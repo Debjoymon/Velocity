@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "Velocity Integration Module",
+  "version": "1.0.0",
+  "description": "Catch browser downloads and open them automatically in Velocity Download Manager.",
+  "permissions": ["downloads", "storage"],
+  "host_permissions": ["http://127.0.0.1:17420/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Velocity"
+  }
+}
