@@ -35,6 +35,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 const BST_UNCHECKED: u32 = 0;
 const BST_CHECKED: u32 = 1;
 const SS_ICON: u32 = 0x03;
+const SS_NOPREFIX: u32 = 0x80;
 
 const IDC_AU_URL: usize = 5001;
 const IDC_AU_AUTH: usize = 5002;
@@ -197,7 +198,7 @@ unsafe extern "system" fn add_url_proc(
             let hdc = wparam as HDC;
             SetBkColor(hdc, rgb(240, 240, 240));
             SetTextColor(hdc, rgb(20, 20, 20));
-            APP.with(|c| c.borrow().as_ref().map(|a| a.brush_bg as LRESULT).unwrap_or(0))
+            BG_BRUSH.with(|b| b.get() as LRESULT)
         }
         WM_COMMAND => {
             let id = wparam & 0xFFFF;
@@ -342,7 +343,7 @@ unsafe extern "system" fn complete_proc(
             let hdc = wparam as HDC;
             SetBkColor(hdc, rgb(240, 240, 240));
             SetTextColor(hdc, rgb(20, 20, 20));
-            APP.with(|c| c.borrow().as_ref().map(|a| a.brush_bg as LRESULT).unwrap_or(0))
+            BG_BRUSH.with(|b| b.get() as LRESULT)
         }
         WM_COMMAND => {
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Uuid;
@@ -506,7 +507,7 @@ unsafe extern "system" fn scheduler_proc(
             let hdc = wparam as HDC;
             SetBkColor(hdc, rgb(240, 240, 240));
             SetTextColor(hdc, rgb(20, 20, 20));
-            APP.with(|c| c.borrow().as_ref().map(|a| a.brush_bg as LRESULT).unwrap_or(0))
+            BG_BRUSH.with(|b| b.get() as LRESULT)
         }
         WM_COMMAND => {
             match wparam & 0xFFFF {
@@ -643,9 +644,9 @@ pub fn open_extension_setup_window(owner: HWND) {
             to_wide("Install Velocity Browser Extension (Chrome & Edge)").as_ptr(),
             WS_CAPTION | WS_SYSMENU,
             240,
-            160,
+            150,
             548,
-            344,
+            372,
             owner,
             null_mut(),
             hinst,
@@ -657,7 +658,7 @@ pub fn open_extension_setup_window(owner: HWND) {
             0,
             "STATIC",
             "Browser Integration Setup (Chrome & Microsoft Edge)",
-            WS_CHILD | WS_VISIBLE,
+            WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
             16,
             14,
             500,
@@ -723,16 +724,16 @@ pub fn open_extension_setup_window(owner: HWND) {
         create_child(0, "BUTTON", "Copy Path", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 358, 131, 76, 24, hwnd, IDC_EXT_COPY, font);
         create_child(0, "BUTTON", "Open Folder", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 438, 131, 78, 24, hwnd, IDC_EXT_OPEN_DIR, font);
 
-        create_child(0, "BUTTON", "Quick 1-Time Setup", WS_CHILD | WS_VISIBLE | BS_GROUPBOX as u32, 16, 164, 500, 74, hwnd, 0, font);
+        create_child(0, "BUTTON", "Quick 1-Time Setup", WS_CHILD | WS_VISIBLE | BS_GROUPBOX as u32, 16, 164, 500, 92, hwnd, 0, font);
         create_child(
             0,
             "STATIC",
             "1. Click \"Open Chrome Extensions\" or \"Open Edge Extensions\" below (path is auto-copied).\r\n2. Turn ON \"Developer mode\" (top-right in Chrome, left sidebar in Edge).\r\n3. Click \"Load unpacked\", press Ctrl+V, and select the Velocity extension folder.",
-            WS_CHILD | WS_VISIBLE,
+            WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
             28,
             182,
             478,
-            48,
+            66,
             hwnd,
             0,
             font,
@@ -744,7 +745,7 @@ pub fn open_extension_setup_window(owner: HWND) {
             "Open Chrome Extensions",
             WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON as u32,
             16,
-            248,
+            266,
             174,
             28,
             hwnd,
@@ -757,7 +758,7 @@ pub fn open_extension_setup_window(owner: HWND) {
             "Open Edge Extensions",
             WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32,
             198,
-            248,
+            266,
             170,
             28,
             hwnd,
@@ -770,7 +771,7 @@ pub fn open_extension_setup_window(owner: HWND) {
             "Close",
             WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32,
             430,
-            248,
+            266,
             86,
             28,
             hwnd,
@@ -784,7 +785,7 @@ pub fn open_extension_setup_window(owner: HWND) {
             "Don't show this dialog automatically on startup",
             WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX as u32,
             16,
-            284,
+            304,
             360,
             18,
             hwnd,

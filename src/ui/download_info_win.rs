@@ -3,7 +3,7 @@ use crate::model::{detect_category, format_size};
 use crate::ui::main_win::refresh_main_list;
 use crate::ui::progress_win::open_progress_window;
 use crate::ui::raster::file_icon_kind_for;
-use crate::ui::state::{DownloadInfoState, APP};
+use crate::ui::state::{DownloadInfoState, APP, BG_BRUSH};
 use crate::ui::win32_util::{
     create_child, get_hinstance, get_window_text, rgb, set_window_text, to_wide,
 };
@@ -282,7 +282,7 @@ unsafe extern "system" fn download_info_proc(
             let hdc = wparam as HDC;
             SetBkColor(hdc, rgb(240, 240, 240));
             SetTextColor(hdc, rgb(20, 20, 20));
-            APP.with(|c| c.borrow().as_ref().map(|a| a.brush_bg as LRESULT).unwrap_or(0))
+            BG_BRUSH.with(|b| b.get() as LRESULT)
         }
         WM_COMMAND => {
             let id = wparam & 0xFFFF;
@@ -545,7 +545,7 @@ unsafe extern "system" fn prompt_proc(
             let hdc = wparam as HDC;
             SetBkColor(hdc, rgb(240, 240, 240));
             SetTextColor(hdc, rgb(20, 20, 20));
-            APP.with(|c| c.borrow().as_ref().map(|a| a.brush_bg as LRESULT).unwrap_or(0))
+            BG_BRUSH.with(|b| b.get() as LRESULT)
         }
         WM_COMMAND => {
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PromptState;

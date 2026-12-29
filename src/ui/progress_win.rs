@@ -2,7 +2,7 @@ use crate::model::{
     format_eta, format_rate, format_size_3dec, CompletionOptions, DownloadStatus, ShutdownMode,
 };
 use crate::ui::main_win::refresh_main_list;
-use crate::ui::state::{ProgressWinState, APP};
+use crate::ui::state::{ProgressWinState, APP, BG_BRUSH};
 use crate::ui::win32_util::{
     create_child, draw_rect_border, fill_solid, fill_vertical_band, get_hinstance, get_window_text,
     lv_add_col, lv_insert_row, lv_set_subitem, rgb, set_window_text, to_wide,
@@ -563,7 +563,7 @@ unsafe extern "system" fn progress_proc(
             let hdc = wparam as HDC;
             SetBkColor(hdc, rgb(240, 240, 240));
             SetTextColor(hdc, rgb(20, 20, 20));
-            APP.with(|c| c.borrow().as_ref().map(|a| a.brush_bg as LRESULT).unwrap_or(0))
+            BG_BRUSH.with(|b| b.get() as LRESULT)
         }
         WM_NOTIFY => {
             let hdr = &*(lparam as *const NMHDR);
