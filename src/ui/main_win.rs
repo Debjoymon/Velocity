@@ -1295,17 +1295,27 @@ unsafe extern "system" fn main_wnd_proc(
                         req.cookies,
                         None,
                         None,
+                        req.yt_watch_url,
+                        req.yt_height,
+                        req.yt_audio_only,
+                        req.yt_itag,
+                        req.content_length,
                     );
                 } else {
                     let id_opt = APP.with(|cell| {
                         let mut opt = cell.borrow_mut();
                         let app = opt.as_mut().unwrap();
                         let fname = clean_name.unwrap_or_else(|| crate::engine::extract_filename(None, &req.url));
-                        let cat = crate::model::detect_category(&fname, &app.settings);
+                        let cat = if req.yt_watch_url.is_some() {
+                            if req.yt_audio_only { "Music".to_string() } else { "Video".to_string() }
+                        } else {
+                            crate::model::detect_category(&fname, &app.settings)
+                        };
                         let path = app.settings.dir_for_category(&cat).join(&fname);
                         let item = app.create_download_item(
-                            req.url, None, fname, path, cat, String::new(), None, false,
-                            req.referer, req.user_agent, req.cookies, None, None, true,
+                            req.url, None, fname, path, cat, String::new(), req.content_length, false,
+                            req.referer, req.user_agent, req.cookies, None, None,
+                            req.yt_watch_url, req.yt_height, req.yt_audio_only, req.yt_itag, true,
                         );
                         Some(item.id)
                     });

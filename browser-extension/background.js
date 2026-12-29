@@ -18,6 +18,7 @@ let lastConfigAt = 0;
 
 // In-memory map mirrored to chrome.storage.session so MV3 service worker restarts stay seamless
 const tabMediaMap = new Map();
+const tabYtMediaMap = new Map();
 const recentlyCaptured = new Map();
 const capturedDownloadIds = new Set();
 
@@ -131,7 +132,17 @@ function markCaptured(url) {
   recentlyCaptured.set(url, Date.now());
 }
 
-async function sendCapture({ url, filename = null, referrer = null, skipDedup = false }) {
+async function sendCapture({
+  url,
+  filename = null,
+  referrer = null,
+  skipDedup = false,
+  yt_watch_url = null,
+  yt_height = null,
+  yt_audio_only = false,
+  yt_itag = null,
+  content_length = null,
+}) {
   if (!isHttpUrl(url)) return false;
   if (!skipDedup && isRecentlyCaptured(url)) return true;
 
@@ -154,6 +165,11 @@ async function sendCapture({ url, filename = null, referrer = null, skipDedup = 
         referrer: referrer || null,
         user_agent: userAgent,
         cookies,
+        yt_watch_url: yt_watch_url || null,
+        yt_height: typeof yt_height === "number" ? yt_height : null,
+        yt_audio_only: Boolean(yt_audio_only),
+        yt_itag: typeof yt_itag === "number" ? yt_itag : null,
+        content_length: typeof content_length === "number" && content_length > 0 ? content_length : null,
       }),
     });
     if (resp.ok) {
@@ -426,8 +442,9 @@ async function recordTabMedia(tabId, entry) {
 
 async function clearTabMedia(tabId) {
   tabMediaMap.delete(tabId);
+  tabYtMediaMap.delete(tabId);
   try {
-    await chrome.storage.session.remove(`media_${tabId}`);
+    await chrome.storage.session.remove([`media_${tabId}`, `yt_${tabId}`]);
   } catch {
     // Ignore
   }
@@ -518,9 +535,29 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     const tabId = typeof msg.tabId === "number" ? msg.tabId : sender.tab && sender.tab.id;
     (async () => {
       const list = typeof tabId === "number" && tabId >= 0 ? await getTabMedia(tabId) : [];
-      sendResponse({ media: list });
+      let yt = typeof tabId === "number" && tabId >= 0 ? (tabYtMediaMap.get(tabId) || null) : null;
+      if (!yt && typeof tabId === "number" && tabId >= 0) {
+        try {
+          const st = await chrome.storage.session.get({ [`yt_${tabId}`]: null });
+          yt = st[`yt_${tabId}`] || null;
+          if (yt) tabYtMediaMap.set(tabId, yt);
+        } catch {
+          // ignore
+        }
+      }
+      sendResponse({ media: list, ytMedia: yt });
     })();
     return true;
+  }
+
+  if (msg.type === "VELOCITY_SET_YT_MEDIA") {
+    const tabId = sender.tab && sender.tab.id;
+    if (typeof tabId === "number" && tabId >= 0 && msg.ytMedia) {
+      tabYtMediaMap.set(tabId, msg.ytMedia);
+      chrome.storage.session.set({ [`yt_${tabId}`]: msg.ytMedia }).catch(() => {});
+    }
+    sendResponse({ ok: true });
+    return false;
   }
 
   if (msg.type === "VELOCITY_ADD_DOM_MEDIA") {
@@ -564,6 +601,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         url: msg.url,
         filename: msg.filename || null,
         referrer: msg.referrer || (sender.tab && sender.tab.url) || null,
+        skipDedup: Boolean(msg.yt_watch_url),
+        yt_watch_url: msg.yt_watch_url || null,
+        yt_height: typeof msg.yt_height === "number" ? msg.yt_height : null,
+        yt_audio_only: Boolean(msg.yt_audio_only),
+        yt_itag: typeof msg.yt_itag === "number" ? msg.yt_itag : null,
+        content_length: typeof msg.content_length === "number" ? msg.content_length : null,
       });
       sendResponse({ ok });
     })();

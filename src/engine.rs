@@ -689,6 +689,15 @@ async fn run_download_job(
     snapshot: Arc<Mutex<LiveSnapshot>>,
 ) -> Result<(), String> {
     let client = build_client(&settings)?;
+
+    let low_url = item.url.to_ascii_lowercase();
+    let is_stream = item.yt_watch_url.is_some()
+        || low_url.contains(".m3u8")
+        || low_url.contains(".mpd");
+    if is_stream {
+        return run_ytdlp_download_job(item, settings, client, control_rx, snapshot).await;
+    }
+
     let extra = ExtraRequestHeaders {
         referer: item.referer.clone(),
         user_agent: item.user_agent.clone(),
@@ -1465,4 +1474,301 @@ mod tests {
         settings.file_types.excluded_addresses.push("https://cdn.blocked.org/".to_string());
         assert!(settings.is_url_excluded("https://cdn.blocked.org/file.exe"));
     }
+
+    #[test]
+    fn test_parse_yt_progress_line() {
+        let p = parse_yt_progress_line("VEL|1048576|10485760|NA|2097152.5|4").unwrap();
+        assert_eq!(p.0, 1048576);
+        assert_eq!(p.1, Some(10485760));
+        assert!((p.2 - 2097152.5).abs() < 1.0);
+        assert_eq!(p.3, Some(4));
+
+        let est = parse_yt_progress_line("VEL|500|NA|2000|1000|NA").unwrap();
+        assert_eq!(est.0, 500);
+        assert_eq!(est.1, Some(2000));
+        assert!((est.2 - 1000.0).abs() < 1.0);
+        assert_eq!(est.3, None);
+
+        assert!(parse_yt_progress_line("[download] 10% of 50MiB").is_none());
+    }
+}
+
+fn parse_yt_progress_line(line: &str) -> Option<(u64, Option<u64>, f64, Option<u64>)> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with("VEL|") {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split('|').collect();
+    if parts.len() < 6 {
+        return None;
+    }
+    let parse_opt_u64 = |s: &str| -> Option<u64> {
+        let t = s.trim();
+        if t.is_empty() || t == "NA" || t == "None" {
+            return None;
+        }
+        t.parse::<f64>().ok().filter(|v| *v >= 0.0).map(|v| v.round() as u64)
+    };
+    let downloaded = parse_opt_u64(parts[1]).unwrap_or(0);
+    let total = parse_opt_u64(parts[2]).or_else(|| parse_opt_u64(parts[3]));
+    let speed = parts[4].trim().parse::<f64>().ok().filter(|v| *v >= 0.0).unwrap_or(0.0);
+    let eta = parse_opt_u64(parts[5]);
+    Some((downloaded, total, speed, eta))
+}
+
+async fn run_ytdlp_download_job(
+    item: DownloadItem,
+    settings: AppSettings,
+    client: Client,
+    mut control_rx: watch::Receiver<ControlSignal>,
+    snapshot: Arc<Mutex<LiveSnapshot>>,
+) -> Result<(), String> {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let set_stage = |msg: &str| {
+        let mut s = snapshot.lock().unwrap();
+        s.status = DownloadStatus::Connecting;
+        s.segments = vec![SegmentProgress {
+            id: 1,
+            start: 0,
+            end: s.total_size.unwrap_or(0),
+            downloaded: s.downloaded,
+            info: msg.to_string(),
+        }];
+    };
+
+    set_stage("Preparing YouTube download engine...");
+    let yt_dlp_path = crate::storage::ensure_yt_dlp(&client).await?;
+
+    let is_yt = item.yt_watch_url.is_some();
+    let target_url = item.yt_watch_url.clone().unwrap_or_else(|| item.url.clone());
+    let need_ffmpeg = is_yt && !item.yt_audio_only && item.yt_height.unwrap_or(1080) > 360;
+    let ffmpeg_dir = if need_ffmpeg {
+        set_stage("Preparing FFmpeg for HD merge (first time only)...");
+        crate::storage::ensure_ffmpeg(&client)
+            .await
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+    } else {
+        crate::storage::find_ffmpeg().and_then(|p| p.parent().map(|d| d.to_path_buf()))
+    };
+
+    if let Some(parent) = item.save_path.parent() {
+        let _ = tokio::fs::create_dir_all(parent).await;
+    }
+
+    let fmt_sel = if item.yt_audio_only {
+        "bestaudio[ext=m4a]/bestaudio".to_string()
+    } else if let Some(h) = item.yt_height {
+        if h > 360 && ffmpeg_dir.is_some() {
+            format!("bestvideo[height<={h}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<={h}]+bestaudio/best[height<={h}][ext=mp4]/best[height<={h}]/best")
+        } else {
+            format!("best[height<={h}][ext=mp4]/best[height<={h}]/best")
+        }
+    } else if ffmpeg_dir.is_some() {
+        "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best".to_string()
+    } else {
+        "best[ext=mp4]/best".to_string()
+    };
+
+    let mut cmd = tokio::process::Command::new(&yt_dlp_path);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+
+    cmd.arg("--newline")
+        .arg("--progress")
+        .arg("--no-playlist")
+        .arg("--concurrent-fragments")
+        .arg("8")
+        .arg("--progress-template")
+        .arg("download:VEL|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s")
+        .arg("-f")
+        .arg(&fmt_sel)
+        .arg("-o")
+        .arg(item.save_path.to_string_lossy().to_string());
+
+    if !item.yt_audio_only && ffmpeg_dir.is_some() {
+        cmd.arg("--merge-output-format").arg("mp4");
+    }
+    if let Some(ref fdir) = ffmpeg_dir {
+        cmd.arg("--ffmpeg-location").arg(fdir.to_string_lossy().to_string());
+    }
+    if let Some(ref ua) = item.user_agent {
+        if !ua.trim().is_empty() {
+            cmd.arg("--user-agent").arg(ua.trim());
+        }
+    }
+    if let Some(ref rf) = item.referer {
+        if !rf.trim().is_empty() {
+            cmd.arg("--add-header").arg(format!("Referer: {}", rf.trim()));
+        }
+    }
+    if let Some(ref ck) = item.cookies {
+        if !ck.trim().is_empty() && !is_yt {
+            cmd.arg("--add-header").arg(format!("Cookie: {}", ck.trim()));
+        }
+    }
+    if settings.proxy.mode == ProxyMode::Manual && !settings.proxy.host.trim().is_empty() {
+        let p = &settings.proxy;
+        let scheme = if p.use_socks { "socks5" } else { "http" };
+        let port = if p.use_socks {
+            if p.socks_port.trim().is_empty() { "1080" } else { p.socks_port.trim() }
+        } else if p.port.trim().is_empty() {
+            "8080"
+        } else {
+            p.port.trim()
+        };
+        let host = if p.use_socks && !p.socks_host.trim().is_empty() {
+            p.socks_host.trim()
+        } else {
+            p.host.trim()
+        };
+        cmd.arg("--proxy").arg(format!("{scheme}://{host}:{port}"));
+    }
+
+    cmd.arg(&target_url)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    set_stage("Starting download stream...");
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to start yt-dlp: {e}"))?;
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let mut out_lines = stdout.map(|s| BufReader::new(s).lines());
+    let mut err_lines = stderr.map(|s| BufReader::new(s).lines());
+    let mut last_err = String::new();
+    let mut last_downloaded = 0u64;
+    let mut cancelled_or_paused = false;
+
+    loop {
+        tokio::select! {
+            _ = control_rx.changed() => {
+                let sig = *control_rx.borrow();
+                if sig == ControlSignal::Pause || sig == ControlSignal::Cancel {
+                    let _ = child.kill().await;
+                    let mut s = snapshot.lock().unwrap();
+                    s.status = DownloadStatus::Paused;
+                    s.transfer_rate_bps = 0.0;
+                    s.eta_secs = None;
+                    cancelled_or_paused = true;
+                    break;
+                }
+            }
+            line_res = async {
+                match out_lines.as_mut() {
+                    Some(r) => r.next_line().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match line_res {
+                    Ok(Some(line)) => {
+                        if let Some((dl, tot, spd, eta)) = parse_yt_progress_line(&line) {
+                            let mut s = snapshot.lock().unwrap();
+                            s.status = DownloadStatus::Downloading;
+                            if dl > last_downloaded {
+                                s.quota_delta_bytes += dl - last_downloaded;
+                                last_downloaded = dl;
+                            }
+                            s.downloaded = dl;
+                            if let Some(t) = tot {
+                                s.total_size = Some(t);
+                            }
+                            s.transfer_rate_bps = spd;
+                            s.eta_secs = eta;
+                            s.segments = vec![SegmentProgress {
+                                id: 1,
+                                start: 0,
+                                end: s.total_size.unwrap_or(dl).saturating_sub(1),
+                                downloaded: dl,
+                                info: "Receiving data...".to_string(),
+                            }];
+                        } else if line.contains("[Merger]") || line.contains("[ExtractAudio]") {
+                            let mut s = snapshot.lock().unwrap();
+                            s.segments = vec![SegmentProgress {
+                                id: 1,
+                                start: 0,
+                                end: s.total_size.unwrap_or(s.downloaded).saturating_sub(1),
+                                downloaded: s.downloaded,
+                                info: "Merging video & audio...".to_string(),
+                            }];
+                        }
+                    }
+                    Ok(None) => {
+                        out_lines = None;
+                    }
+                    Err(_) => {
+                        out_lines = None;
+                    }
+                }
+            }
+            err_res = async {
+                match err_lines.as_mut() {
+                    Some(r) => r.next_line().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match err_res {
+                    Ok(Some(line)) => {
+                        let t = line.trim();
+                        if !t.is_empty() {
+                            last_err = t.to_string();
+                        }
+                    }
+                    Ok(None) | Err(_) => {
+                        err_lines = None;
+                    }
+                }
+            }
+        }
+
+        if out_lines.is_none() && err_lines.is_none() {
+            break;
+        }
+    }
+
+    if cancelled_or_paused {
+        return Ok(());
+    }
+
+    let status = child
+        .wait()
+        .await
+        .map_err(|e| format!("yt-dlp wait error: {e}"))?;
+    if !status.success() {
+        return Err(if last_err.is_empty() {
+            format!("YouTube download failed (exit {})", status)
+        } else {
+            last_err
+        });
+    }
+
+    let final_size = tokio::fs::metadata(&item.save_path)
+        .await
+        .map(|m| m.len())
+        .ok();
+    let mut s = snapshot.lock().unwrap();
+    s.status = DownloadStatus::Complete;
+    s.final_path = Some(item.save_path.clone());
+    if let Some(sz) = final_size {
+        s.downloaded = sz;
+        s.total_size = Some(sz);
+    }
+    s.transfer_rate_bps = 0.0;
+    s.eta_secs = None;
+    s.completed_now = true;
+    s.segments = vec![SegmentProgress {
+        id: 1,
+        start: 0,
+        end: s.total_size.unwrap_or(s.downloaded).saturating_sub(1),
+        downloaded: s.downloaded,
+        info: "Complete".to_string(),
+    }];
+    Ok(())
 }

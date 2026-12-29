@@ -49,6 +49,11 @@ pub fn open_download_info_window(
     cookies: Option<String>,
     auth_user: Option<String>,
     auth_pass: Option<String>,
+    yt_watch_url: Option<String>,
+    yt_height: Option<u32>,
+    yt_audio_only: bool,
+    yt_itag: Option<u32>,
+    suggested_size: Option<u64>,
 ) {
     // Close any previous info dialog cleanly
     APP.with(|c| {
@@ -76,6 +81,7 @@ pub fn open_download_info_window(
         };
         RegisterClassExW(&wc);
 
+        let is_yt = yt_watch_url.is_some();
         let (font, icon_sm, file_name, category, cats, dir, save_as, rem_checked, ficon48) =
             APP.with(|c| {
                 let opt = c.borrow();
@@ -84,7 +90,15 @@ pub fn open_download_info_window(
                     .as_deref()
                     .and_then(sanitize_filename_basename)
                     .unwrap_or_else(|| crate::engine::extract_filename(None, &url));
-                let cat = detect_category(&fname, &a.settings);
+                let cat = if is_yt {
+                    if yt_audio_only {
+                        "Music".to_string()
+                    } else {
+                        "Video".to_string()
+                    }
+                } else {
+                    detect_category(&fname, &a.settings)
+                };
                 let d = a.settings.dir_for_category(&cat);
                 let sa = d.join(&fname).to_string_lossy().to_string();
                 let rem = *a.settings.save_to.remember_category_paths.get(&cat).unwrap_or(&true);
@@ -157,7 +171,18 @@ pub fn open_download_info_window(
         // Right column: 48x48 icon + file size + Preview button
         let icon_ctrl = create_child(0, "STATIC", "", WS_CHILD | WS_VISIBLE | SS_ICON as u32, 566, 38, 48, 48, hwnd, 0, font);
         SendMessageW(icon_ctrl, STM_SETICON, ficon48 as usize, 0);
-        let size_label = create_child(0, "STATIC", "Fetching...", WS_CHILD | WS_VISIBLE | SS_CENTER as u32, 532, 96, 116, 22, hwnd, 0, font);
+        let init_size_txt = if let Some(sz) = suggested_size.filter(|&s| s > 0) {
+            format_size(sz)
+        } else if is_yt {
+            if yt_audio_only {
+                "YouTube Audio".to_string()
+            } else {
+                "YouTube Video".to_string()
+            }
+        } else {
+            "Fetching...".to_string()
+        };
+        let size_label = create_child(0, "STATIC", &init_size_txt, WS_CHILD | WS_VISIBLE | SS_CENTER as u32, 532, 96, 116, 22, hwnd, 0, font);
         create_child(0, "BUTTON", "Preview", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 538, 128, 104, 30, hwnd, IDC_DI_PREVIEW, font);
 
         // Bottom buttons
@@ -180,11 +205,28 @@ pub fn open_download_info_window(
             font,
         );
 
+        if is_yt {
+            let res_txt = if yt_audio_only {
+                "Audio Only (M4A/WebM)".to_string()
+            } else if let Some(h) = yt_height {
+                format!("{h}p MP4")
+            } else {
+                "Auto Best Quality".to_string()
+            };
+            let ptxt = format!(
+                "Source: YouTube\r\nResolution: {res_txt}\r\nURL: {}\r\nNote: Uses built-in yt-dlp + FFmpeg engine for HD audio/video merge.",
+                yt_watch_url.as_deref().unwrap_or(&url)
+            );
+            set_window_text(preview_box, &ptxt);
+        }
+
         let url_c = url.clone();
         APP.with(|c| {
             let mut opt = c.borrow_mut();
             let a = opt.as_mut().unwrap();
-            a.spawn_probe(url_c, referer.clone(), user_agent.clone(), cookies.clone(), auth_user.clone(), auth_pass.clone());
+            if !is_yt {
+                a.spawn_probe(url_c, referer.clone(), user_agent.clone(), cookies.clone(), auth_user.clone(), auth_pass.clone());
+            }
             a.download_info = Some(DownloadInfoState {
                 hwnd,
                 url_edit,
@@ -201,10 +243,10 @@ pub fn open_download_info_window(
                 final_url: None,
                 file_name,
                 category,
-                content_length: None,
-                resume_capable: false,
+                content_length: suggested_size.filter(|&s| s > 0),
+                resume_capable: !is_yt,
                 headers_preview: Vec::new(),
-                probing: true,
+                probing: !is_yt,
                 probe_error: None,
                 show_preview: false,
                 referer,
@@ -212,6 +254,10 @@ pub fn open_download_info_window(
                 cookies,
                 auth_user,
                 auth_pass,
+                yt_watch_url,
+                yt_height,
+                yt_audio_only,
+                yt_itag,
             });
         });
 
@@ -420,6 +466,10 @@ unsafe extern "system" fn download_info_proc(
                         di.cookies,
                         di.auth_user,
                         di.auth_pass,
+                        di.yt_watch_url,
+                        di.yt_height,
+                        di.yt_audio_only,
+                        di.yt_itag,
                         start_now,
                     );
                     Some(item.id)

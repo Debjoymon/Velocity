@@ -156,6 +156,14 @@ pub struct DownloadItem {
     pub cookies: Option<String>,
     pub auth_user: Option<String>,
     pub auth_pass: Option<String>,
+    #[serde(default)]
+    pub yt_watch_url: Option<String>,
+    #[serde(default)]
+    pub yt_height: Option<u32>,
+    #[serde(default)]
+    pub yt_audio_only: bool,
+    #[serde(default)]
+    pub yt_itag: Option<u32>,
 }
 
 impl DownloadItem {
