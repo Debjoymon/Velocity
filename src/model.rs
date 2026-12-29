@@ -180,8 +180,9 @@ impl DownloadItem {
 
     pub fn window_title(&self) -> String {
         if self.status == DownloadStatus::Complete {
-            format!("100% {}", self.file_name)
-        } else if let Some(total) = self.total_size {
+            return format!("100% {}", self.file_name);
+        }
+        if let Some(total) = self.total_size {
             if total > 0 {
                 let pct = ((self.downloaded as f64 / total as f64) * 100.0).floor().clamp(0.0, 99.0) as u32;
                 return format!("{pct}% {}", self.file_name);
