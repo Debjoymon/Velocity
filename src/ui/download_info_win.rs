@@ -5,7 +5,8 @@ use crate::ui::progress_win::open_progress_window;
 use crate::ui::raster::file_icon_kind_for;
 use crate::ui::state::{DownloadInfoState, APP, BG_BRUSH};
 use crate::ui::win32_util::{
-    create_child, get_hinstance, get_window_text, rgb, set_window_text, to_wide,
+    bring_window_to_front, center_rect, create_child, get_hinstance, get_window_text, rgb,
+    sanitize_filename_basename, set_window_text, to_wide,
 };
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
@@ -20,7 +21,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST, ES_AUTOHSCROLL, ES_MULTILINE, ES_READONLY,
     GWLP_USERDATA, ICON_SMALL, IDC_ARROW, MSG, STM_SETICON, SWP_NOMOVE, SWP_NOZORDER, SW_HIDE,
     SW_SHOW, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_SETICON, WNDCLASSEXW, WS_BORDER,
-    WS_CAPTION, WS_CHILD, WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
+    WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
 };
 
 const BST_UNCHECKED: u32 = 0;
@@ -80,7 +81,8 @@ pub fn open_download_info_window(
                 let opt = c.borrow();
                 let a = opt.as_ref().unwrap();
                 let fname = suggested_name
-                    .filter(|s| !s.trim().is_empty())
+                    .as_deref()
+                    .and_then(sanitize_filename_basename)
                     .unwrap_or_else(|| crate::engine::extract_filename(None, &url));
                 let cat = detect_category(&fname, &a.settings);
                 let d = a.settings.dir_for_category(&cat);
@@ -100,29 +102,31 @@ pub fn open_download_info_window(
                 )
             });
 
+        let (wx, wy) = center_rect(680, 336);
         let hwnd = CreateWindowExW(
             0,
             cls.as_ptr(),
             to_wide("Download File Info").as_ptr(),
-            WS_CAPTION | WS_SYSMENU,
-            240,
-            190,
-            568,
-            286,
-            owner,
+            WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+            wx,
+            wy,
+            680,
+            336,
+            null_mut(),
             null_mut(),
             hinst,
             null_mut(),
         );
+        let _ = owner;
         SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, icon_sm as isize);
 
         // URL
-        create_child(0, "STATIC", "URL", WS_CHILD | WS_VISIBLE | SS_RIGHT as u32, 10, 17, 68, 18, hwnd, 0, font);
-        let url_edit = create_child(0, "EDIT", &url, WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL as u32, 86, 14, 344, 22, hwnd, 0, font);
+        create_child(0, "STATIC", "URL", WS_CHILD | WS_VISIBLE | SS_RIGHT as u32, 12, 20, 82, 20, hwnd, 0, font);
+        let url_edit = create_child(0, "EDIT", &url, WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL as u32, 104, 16, 416, 26, hwnd, 0, font);
 
-        // Category + [+] button matching Screenshot #4
-        create_child(0, "STATIC", "Category", WS_CHILD | WS_VISIBLE | SS_RIGHT as u32, 10, 46, 68, 18, hwnd, 0, font);
-        let cat_combo = create_child(0, "COMBOBOX", "", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST as u32, 86, 43, 210, 180, hwnd, IDC_DI_CAT, font);
+        // Category + [+] button
+        create_child(0, "STATIC", "Category", WS_CHILD | WS_VISIBLE | SS_RIGHT as u32, 12, 54, 82, 20, hwnd, 0, font);
+        let cat_combo = create_child(0, "COMBOBOX", "", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST as u32, 104, 50, 250, 220, hwnd, IDC_DI_CAT, font);
         let mut sel_idx = 0usize;
         for (i, c_name) in cats.iter().enumerate() {
             SendMessageW(cat_combo, CB_ADDSTRING, 0, to_wide(c_name).as_ptr() as isize);
@@ -131,35 +135,35 @@ pub fn open_download_info_window(
             }
         }
         SendMessageW(cat_combo, CB_SETCURSEL, sel_idx, 0);
-        create_child(0, "BUTTON", "+", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 302, 42, 26, 23, hwnd, IDC_DI_ADD_CAT, font);
+        create_child(0, "BUTTON", "+", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 362, 49, 32, 27, hwnd, IDC_DI_ADD_CAT, font);
 
         // Save As
-        create_child(0, "STATIC", "Save As", WS_CHILD | WS_VISIBLE | SS_RIGHT as u32, 10, 75, 68, 18, hwnd, 0, font);
-        let save_edit = create_child(0, "EDIT", &save_as, WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL as u32, 86, 72, 310, 22, hwnd, 0, font);
-        create_child(0, "BUTTON", "...", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 402, 71, 28, 24, hwnd, IDC_DI_BROWSE, font);
+        create_child(0, "STATIC", "Save As", WS_CHILD | WS_VISIBLE | SS_RIGHT as u32, 12, 88, 82, 20, hwnd, 0, font);
+        let save_edit = create_child(0, "EDIT", &save_as, WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL as u32, 104, 84, 376, 26, hwnd, 0, font);
+        create_child(0, "BUTTON", "...", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 486, 83, 34, 28, hwnd, IDC_DI_BROWSE, font);
 
-        // Remember path group box + overlapping checkbox (Screenshot #4)
-        let rem_group = create_child(0, "BUTTON", "", WS_CHILD | WS_VISIBLE | BS_GROUPBOX as u32, 86, 104, 344, 54, hwnd, 0, font);
+        // Remember path group box + overlapping checkbox
+        let rem_group = create_child(0, "BUTTON", "", WS_CHILD | WS_VISIBLE | BS_GROUPBOX as u32, 104, 122, 416, 62, hwnd, 0, font);
         let rem_title = format!("Remember this path for \"{category}\" category");
-        let rem_check = create_child(0, "BUTTON", &rem_title, WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX as u32, 96, 100, 280, 18, hwnd, IDC_DI_REM_CHK, font);
+        let rem_check = create_child(0, "BUTTON", &rem_title, WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX as u32, 114, 118, 344, 20, hwnd, IDC_DI_REM_CHK, font);
         SendMessageW(rem_check, BM_SETCHECK, if rem_checked { BST_CHECKED } else { BST_UNCHECKED } as usize, 0);
-        let rem_dir_edit = create_child(0, "EDIT", &dir, WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL as u32, 96, 124, 322, 22, hwnd, 0, font);
+        let rem_dir_edit = create_child(0, "EDIT", &dir, WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL as u32, 114, 146, 394, 26, hwnd, 0, font);
         EnableWindow(rem_dir_edit, if rem_checked { 1 } else { 0 });
 
         // Description
-        create_child(0, "STATIC", "Description", WS_CHILD | WS_VISIBLE | SS_RIGHT as u32, 10, 174, 68, 18, hwnd, 0, font);
-        let desc_edit = create_child(0, "EDIT", "", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL as u32, 86, 171, 344, 22, hwnd, 0, font);
+        create_child(0, "STATIC", "Description", WS_CHILD | WS_VISIBLE | SS_RIGHT as u32, 12, 206, 82, 20, hwnd, 0, font);
+        let desc_edit = create_child(0, "EDIT", "", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL as u32, 104, 202, 416, 26, hwnd, 0, font);
 
         // Right column: 48x48 icon + file size + Preview button
-        let icon_ctrl = create_child(0, "STATIC", "", WS_CHILD | WS_VISIBLE | SS_ICON as u32, 470, 32, 48, 48, hwnd, 0, font);
+        let icon_ctrl = create_child(0, "STATIC", "", WS_CHILD | WS_VISIBLE | SS_ICON as u32, 566, 38, 48, 48, hwnd, 0, font);
         SendMessageW(icon_ctrl, STM_SETICON, ficon48 as usize, 0);
-        let size_label = create_child(0, "STATIC", "Fetching...", WS_CHILD | WS_VISIBLE | SS_CENTER as u32, 444, 86, 100, 18, hwnd, 0, font);
-        create_child(0, "BUTTON", "Preview", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 448, 114, 92, 26, hwnd, IDC_DI_PREVIEW, font);
+        let size_label = create_child(0, "STATIC", "Fetching...", WS_CHILD | WS_VISIBLE | SS_CENTER as u32, 532, 96, 116, 22, hwnd, 0, font);
+        create_child(0, "BUTTON", "Preview", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 538, 128, 104, 30, hwnd, IDC_DI_PREVIEW, font);
 
         // Bottom buttons
-        create_child(0, "BUTTON", "Download Later", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 86, 208, 112, 28, hwnd, IDC_DI_LATER, font);
-        create_child(0, "BUTTON", "Start Download", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON as u32, 208, 208, 114, 28, hwnd, IDC_DI_START, font);
-        create_child(0, "BUTTON", "Cancel", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 332, 208, 98, 28, hwnd, IDC_DI_CANCEL, font);
+        create_child(0, "BUTTON", "Download Later", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 104, 248, 134, 32, hwnd, IDC_DI_LATER, font);
+        create_child(0, "BUTTON", "Start Download", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON as u32, 250, 248, 138, 32, hwnd, IDC_DI_START, font);
+        create_child(0, "BUTTON", "Cancel", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 400, 248, 120, 32, hwnd, IDC_DI_CANCEL, font);
 
         // Expandable preview headers box (initially hidden)
         let preview_box = create_child(
@@ -167,10 +171,10 @@ pub fn open_download_info_window(
             "EDIT",
             "",
             WS_CHILD | WS_BORDER | WS_VSCROLL | ES_MULTILINE as u32 | ES_READONLY as u32,
-            14,
-            246,
-            524,
-            110,
+            16,
+            294,
+            632,
+            124,
             hwnd,
             0,
             font,
@@ -212,6 +216,7 @@ pub fn open_download_info_window(
         });
 
         ShowWindow(hwnd, SW_SHOW);
+        bring_window_to_front(hwnd);
     }
 }
 
@@ -369,9 +374,9 @@ unsafe extern "system" fn download_info_proc(
                 APP.with(|c| {
                     if let Some(di) = c.borrow_mut().as_mut().unwrap().download_info.as_mut() {
                         di.show_preview = !di.show_preview;
-                        let new_h = if di.show_preview { 410 } else { 286 };
+                        let new_h = if di.show_preview { 468 } else { 336 };
                         ShowWindow(di.preview_box, if di.show_preview { SW_SHOW } else { SW_HIDE });
-                        SetWindowPos(hwnd, null_mut(), 0, 0, 568, new_h, SWP_NOMOVE | SWP_NOZORDER);
+                        SetWindowPos(hwnd, null_mut(), 0, 0, 680, new_h, SWP_NOMOVE | SWP_NOZORDER);
                     }
                 });
             } else if id == IDC_DI_START || id == IDC_DI_LATER {
@@ -519,6 +524,7 @@ pub fn prompt_single_text(owner: HWND, title: &str, label: &str, initial: &str) 
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut state as *mut PromptState as isize);
         EnableWindow(owner, 0);
         ShowWindow(hwnd, SW_SHOW);
+        bring_window_to_front(hwnd);
 
         let mut msg: MSG = std::mem::zeroed();
         while !state.done && IsWindow(hwnd) != 0 && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {

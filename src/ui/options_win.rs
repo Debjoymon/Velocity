@@ -175,8 +175,8 @@ pub fn open_options_window(owner: HWND) {
             let opt = c.borrow();
             let a = opt.as_ref().unwrap();
             (
-                a.font_ui,
-                a.font_bold,
+                a.font_opt,
+                a.font_opt_bold,
                 a.icons.app_icon_small,
                 a.icons.opt_icons[0],
                 a.settings.clone(),

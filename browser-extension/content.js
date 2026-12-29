@@ -422,5 +422,109 @@
   });
   mo.observe(document.documentElement, { childList: true, subtree: true });
 
+  // ---------- Layer 1 Direct Link-Click Interceptor ----------
+  const DEFAULT_EXTS = [
+    "3gp","7z","aac","ace","aif","apk","arj","asf","avi","bin","bz2","doc","docx",
+    "exe","flac","gz","gzip","img","iso","lzh","m4a","m4v","mkv","mov","mp3","mp4",
+    "mpa","mpe","mpeg","mpg","msi","msu","ogg","ogv","pdf","plj","pps","ppt","pptx",
+    "qt","rar","rm","rmvb","sea","sit","sitx","tar","tif","tiff","wav","webm","wma",
+    "wmv","xls","xlsx","z","zip",
+  ];
+  let captureExtSet = new Set(DEFAULT_EXTS);
+  let excludedSitePatterns = [];
+  let extEnabled = true;
+  let bypassNextClick = false;
+
+  function loadInterceptorPrefs() {
+    chrome.storage.local.get(
+      { enabled: true, captureExtensions: [], excludedSites: [] },
+      (res) => {
+        extEnabled = Boolean(res.enabled);
+        if (Array.isArray(res.captureExtensions) && res.captureExtensions.length > 0) {
+          captureExtSet = new Set(
+            res.captureExtensions.map((e) => String(e).replace(/[^a-z0-9]/gi, "").toLowerCase()).filter(Boolean)
+          );
+        }
+        if (Array.isArray(res.excludedSites)) {
+          excludedSitePatterns = res.excludedSites.map((s) => String(s).trim().toLowerCase()).filter(Boolean);
+        }
+      }
+    );
+  }
+
+  function isExcludedHost(host) {
+    const h = (host || "").toLowerCase();
+    return excludedSitePatterns.some((pat) => {
+      if (pat.startsWith("*.")) {
+        const suffix = pat.slice(1);
+        return h.endsWith(suffix) || h === pat.slice(2);
+      }
+      return h === pat || h.endsWith(`.${pat}`);
+    });
+  }
+
+  function looksLikeDownloadLink(anchor) {
+    const rawHref = anchor.href || anchor.getAttribute("href") || "";
+    if (!rawHref.startsWith("http://") && !rawHref.startsWith("https://")) return false;
+    let parsed;
+    try {
+      parsed = new URL(rawHref);
+    } catch {
+      return false;
+    }
+    if (isExcludedHost(parsed.hostname)) return false;
+    if (anchor.hasAttribute("download")) return true;
+    const path = parsed.pathname.toLowerCase();
+    const dot = path.lastIndexOf(".");
+    if (dot >= 0 && dot > path.lastIndexOf("/")) {
+      const ext = path.slice(dot + 1);
+      if (captureExtSet.has(ext)) return true;
+    }
+    return false;
+  }
+
+  document.addEventListener(
+    "click",
+    (e) => {
+      if (bypassNextClick) {
+        bypassNextClick = false;
+        return;
+      }
+      if (!extEnabled || e.button !== 0 || e.ctrlKey || e.shiftKey || e.metaKey || e.altKey) {
+        return;
+      }
+      const anchor = e.target && e.target.closest ? e.target.closest("a[href]") : null;
+      if (!anchor || !looksLikeDownloadLink(anchor)) return;
+
+      const url = anchor.href;
+      const dlName = anchor.getAttribute("download") || null;
+
+      e.preventDefault();
+      e.stopPropagation();
+
+      chrome.runtime.sendMessage(
+        {
+          type: "VELOCITY_CAPTURE_LINK",
+          url,
+          filename: dlName && dlName.trim() ? dlName.trim() : null,
+          referrer: location.href,
+        },
+        (resp) => {
+          if (chrome.runtime.lastError || !resp || !resp.ok) {
+            // Velocity offline or disabled: fall back seamlessly to normal browser download
+            bypassNextClick = true;
+            anchor.click();
+          }
+        }
+      );
+    },
+    true
+  );
+
+  chrome.storage.onChanged.addListener(() => {
+    loadInterceptorPrefs();
+  });
+  loadInterceptorPrefs();
+
   syncState();
 })();

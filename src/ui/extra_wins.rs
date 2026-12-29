@@ -10,8 +10,8 @@ use crate::ui::progress_win::open_progress_window;
 use crate::ui::raster::file_icon_kind_for;
 use crate::ui::state::{BatchWinState, SchedulerWinState, APP, BG_BRUSH};
 use crate::ui::win32_util::{
-    create_child, get_hinstance, get_window_text, lv_add_col, lv_insert_row, lv_set_subitem, rgb,
-    set_window_text, to_wide,
+    bring_window_to_front, center_rect, create_child, get_hinstance, get_window_text, lv_add_col,
+    lv_insert_row, lv_set_subitem, rgb, set_window_text, to_wide,
 };
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
@@ -72,7 +72,7 @@ pub fn open_add_url_window(owner: HWND) {
         let (font, icon_sm) = APP.with(|c| {
             let opt = c.borrow();
             let a = opt.as_ref().unwrap();
-            (a.font_ui, a.icons.app_icon_small)
+            (a.font_opt, a.icons.app_icon_small)
         });
 
         let hwnd = CreateWindowExW(
@@ -269,8 +269,8 @@ pub fn open_complete_window(owner: HWND, id: Uuid) {
             let a = opt.as_ref()?;
             let d = a.downloads.iter().find(|x| x.id == id)?;
             Some((
-                a.font_ui,
-                a.font_bold,
+                a.font_opt,
+                a.font_opt_bold,
                 a.icons.app_icon_small,
                 a.icons.file_48(file_icon_kind_for(&d.file_name)),
                 d.downloaded,
@@ -281,20 +281,22 @@ pub fn open_complete_window(owner: HWND, id: Uuid) {
             return;
         };
 
+        let (wx, wy) = center_rect(455, 188);
         let hwnd = CreateWindowExW(
             0,
             cls.as_ptr(),
             to_wide("Download complete").as_ptr(),
             WS_CAPTION | WS_SYSMENU,
-            300,
-            220,
+            wx,
+            wy,
             455,
             188,
-            owner,
+            null_mut(),
             null_mut(),
             hinst,
             null_mut(),
         );
+        let _ = owner;
         SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, icon_sm as isize);
 
         let boxed = Box::into_raw(Box::new(id));
@@ -329,6 +331,7 @@ pub fn open_complete_window(owner: HWND, id: Uuid) {
             }
         });
         ShowWindow(hwnd, SW_SHOW);
+        bring_window_to_front(hwnd);
     }
 }
 
@@ -421,7 +424,7 @@ pub fn open_scheduler_window(owner: HWND) {
         let (font, icon_sm, sched) = APP.with(|c| {
             let opt = c.borrow();
             let a = opt.as_ref().unwrap();
-            (a.font_ui, a.icons.app_icon_small, a.settings.scheduler.clone())
+            (a.font_opt, a.icons.app_icon_small, a.settings.scheduler.clone())
         });
 
         let hwnd = CreateWindowExW(
@@ -631,8 +634,8 @@ pub fn open_extension_setup_window(owner: HWND) {
             let opt = c.borrow();
             let a = opt.as_ref().unwrap();
             (
-                a.font_ui,
-                a.font_bold,
+                a.font_opt,
+                a.font_opt_bold,
                 a.icons.app_icon_small,
                 a.settings.general.hide_ext_setup_on_startup,
             )
@@ -909,24 +912,26 @@ pub fn open_batch_links_window(owner: HWND, req: BatchCaptureRequest) {
         let (font, icon_sm) = APP.with(|c| {
             let opt = c.borrow();
             let a = opt.as_ref().unwrap();
-            (a.font_ui, a.icons.app_icon_small)
+            (a.font_opt, a.icons.app_icon_small)
         });
 
         let count = req.links.len();
+        let (wx, wy) = center_rect(636, 422);
         let hwnd = CreateWindowExW(
             0,
             cls.as_ptr(),
             to_wide("Download All Links with Velocity").as_ptr(),
             WS_CAPTION | WS_SYSMENU,
-            210,
-            135,
+            wx,
+            wy,
             636,
             422,
-            owner,
+            null_mut(),
             null_mut(),
             hinst,
             null_mut(),
         );
+        let _ = owner;
         SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, icon_sm as isize);
 
         create_child(
@@ -997,6 +1002,7 @@ pub fn open_batch_links_window(owner: HWND, req: BatchCaptureRequest) {
             }
         });
         ShowWindow(hwnd, SW_SHOW);
+        bring_window_to_front(hwnd);
     }
 }
 

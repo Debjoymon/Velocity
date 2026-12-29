@@ -109,6 +109,18 @@ pub struct ProgressWinState {
     pub cp_shut_combo: HWND,
     pub show_details: bool,
     pub current_tab: i32,
+    // Zero-flicker diff cache
+    pub last_title: String,
+    pub last_status: String,
+    pub last_size: String,
+    pub last_dl: String,
+    pub last_rate: String,
+    pub last_eta: String,
+    pub last_resume: String,
+    pub last_pause_btn: String,
+    pub last_pct_pos: i32,
+    pub last_downloaded: u64,
+    pub last_seg_rows: Vec<(String, String, String)>,
 }
 
 pub struct OptionsWinState {
@@ -229,6 +241,8 @@ pub struct NativeApp {
     pub font_ui: HFONT,
     pub font_bold: HFONT,
     pub font_small: HFONT,
+    pub font_opt: HFONT,
+    pub font_opt_bold: HFONT,
     pub brush_bg: HBRUSH,
     pub brush_white: HBRUSH,
     pub brush_toolbar: HBRUSH,
@@ -254,6 +268,7 @@ pub struct NativeApp {
     pub last_save: Instant,
     pub last_sched_check: Instant,
     pub dirty: bool,
+    pub last_list_rows: Vec<(Uuid, [String; 8], i32, i32)>,
 }
 
 thread_local! {
@@ -288,10 +303,13 @@ impl NativeApp {
         let manager = DownloadManager::new(runtime.clone());
         let icons = NativeIcons::new();
 
-        // Crisp 9pt ClearType Segoe UI at 96 DPI = -12px height
-        let font_ui = create_ui_font(-12, false);
-        let font_bold = create_ui_font(-13, true);
-        let font_small = create_ui_font(-11, false);
+        // Spacious readable 10.5pt ClearType Segoe UI for Home/Download/Progress,
+        // plus exact 9pt font_opt for the pixel-verified 9-tab Options & utility dialogs.
+        let font_ui = create_ui_font(-14, false);
+        let font_bold = create_ui_font(-15, true);
+        let font_small = create_ui_font(-12, false);
+        let font_opt = create_ui_font(-12, false);
+        let font_opt_bold = create_ui_font(-13, true);
 
         let brush_bg = unsafe { CreateSolidBrush(rgb(240, 240, 240)) };
         let brush_white = unsafe { CreateSolidBrush(rgb(255, 255, 255)) };
@@ -324,6 +342,8 @@ impl NativeApp {
             font_ui,
             font_bold,
             font_small,
+            font_opt,
+            font_opt_bold,
             brush_bg,
             brush_white,
             brush_toolbar,
@@ -346,6 +366,7 @@ impl NativeApp {
             last_save: Instant::now(),
             last_sched_check: Instant::now(),
             dirty: false,
+            last_list_rows: Vec::new(),
         }
     }
 

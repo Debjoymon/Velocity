@@ -17,8 +17,8 @@ use crate::ui::raster::win32::{
 use crate::ui::raster::{file_icon_kind_for, ALL_TOOLBAR_ICONS, ToolbarIcon};
 use crate::ui::state::{SidebarFilter, SortColumn, APP};
 use crate::ui::win32_util::{
-    create_child, draw_rect_border, fill_solid, get_hinstance, lv_add_col, lv_insert_row,
-    lv_set_subitem, rgb, to_wide, tv_insert,
+    center_rect, create_child, draw_rect_border, fill_solid, get_hinstance, lv_add_col,
+    lv_insert_row, lv_set_subitem, rgb, sanitize_filename_basename, to_wide, tv_insert,
 };
 use std::ptr::{null, null_mut};
 use uuid::Uuid;
@@ -53,6 +53,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_SETREDRAW: u32 = 0x000B;
 
 #[inline]
 fn get_x_lparam(lp: LPARAM) -> i32 {
@@ -111,17 +112,17 @@ struct TbBtn {
 }
 
 const TB_BTNS: [TbBtn; 11] = [
-    TbBtn { icon: ToolbarIcon::AddUrl, label: "Add URL", width: 62, has_dropdown: false },
-    TbBtn { icon: ToolbarIcon::Resume, label: "Resume", width: 60, has_dropdown: false },
-    TbBtn { icon: ToolbarIcon::Stop, label: "Stop", width: 54, has_dropdown: false },
-    TbBtn { icon: ToolbarIcon::StopAll, label: "Stop All", width: 60, has_dropdown: false },
-    TbBtn { icon: ToolbarIcon::Delete, label: "Delete", width: 56, has_dropdown: false },
-    TbBtn { icon: ToolbarIcon::DeleteCompleted, label: "Delete Co...", width: 72, has_dropdown: false },
-    TbBtn { icon: ToolbarIcon::Options, label: "Options", width: 60, has_dropdown: false },
-    TbBtn { icon: ToolbarIcon::Scheduler, label: "Scheduler", width: 66, has_dropdown: false },
-    TbBtn { icon: ToolbarIcon::StartQueue, label: "Start Qu...", width: 72, has_dropdown: true },
-    TbBtn { icon: ToolbarIcon::StopQueue, label: "Stop Qu...", width: 72, has_dropdown: true },
-    TbBtn { icon: ToolbarIcon::TellAFriend, label: "Tell a Friend", width: 78, has_dropdown: false },
+    TbBtn { icon: ToolbarIcon::AddUrl, label: "Add URL", width: 68, has_dropdown: false },
+    TbBtn { icon: ToolbarIcon::Resume, label: "Resume", width: 66, has_dropdown: false },
+    TbBtn { icon: ToolbarIcon::Stop, label: "Stop", width: 58, has_dropdown: false },
+    TbBtn { icon: ToolbarIcon::StopAll, label: "Stop All", width: 66, has_dropdown: false },
+    TbBtn { icon: ToolbarIcon::Delete, label: "Delete", width: 60, has_dropdown: false },
+    TbBtn { icon: ToolbarIcon::DeleteCompleted, label: "Delete Co...", width: 82, has_dropdown: false },
+    TbBtn { icon: ToolbarIcon::Options, label: "Options", width: 68, has_dropdown: false },
+    TbBtn { icon: ToolbarIcon::Scheduler, label: "Scheduler", width: 74, has_dropdown: false },
+    TbBtn { icon: ToolbarIcon::StartQueue, label: "Start Qu...", width: 82, has_dropdown: true },
+    TbBtn { icon: ToolbarIcon::StopQueue, label: "Stop Qu...", width: 82, has_dropdown: true },
+    TbBtn { icon: ToolbarIcon::TellAFriend, label: "Tell a Friend", width: 88, has_dropdown: false },
 ];
 
 fn tb_rect(idx: usize) -> RECT {
@@ -133,7 +134,7 @@ fn tb_rect(idx: usize) -> RECT {
         left: x,
         top: 3,
         right: x + TB_BTNS[idx].width,
-        bottom: 71,
+        bottom: 75,
     }
 }
 
@@ -230,16 +231,25 @@ pub fn create_main_window() -> HWND {
         };
         RegisterClassExW(&wc_main);
 
+        let (win_w, win_h) = APP.with(|cell| {
+            let opt = cell.borrow();
+            let app = opt.as_ref().unwrap();
+            (
+                app.settings.general.main_win_w.clamp(900, 1800),
+                app.settings.general.main_win_h.clamp(480, 1000),
+            )
+        });
+        let (wx, wy) = center_rect(win_w, win_h);
         let title = to_wide("Velocity 1.0");
         let hwnd = CreateWindowExW(
             0,
             cls_main.as_ptr(),
             title.as_ptr(),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            950,
-            515,
+            wx,
+            wy,
+            win_w,
+            win_h,
             null_mut(),
             null_mut(),
             hinst,
@@ -273,8 +283,8 @@ pub fn create_main_window() -> HWND {
             WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
             0,
             0,
-            950,
-            74,
+            win_w,
+            78,
             hwnd,
             IDC_TOOLBAR as _,
             hinst,
@@ -331,7 +341,7 @@ pub fn create_main_window() -> HWND {
             font_ui,
         );
         SendMessageW(tree, TVM_SETIMAGELIST, TVSIL_NORMAL as usize, tree_iml as isize);
-        SendMessageW(tree, TVM_SETITEMHEIGHT, 17, 0);
+        SendMessageW(tree, TVM_SETITEMHEIGHT, 21, 0);
         populate_tree(tree);
 
         // Native Win32 SysListView32 (classic soft sunken border + 8 IDM columns!)
@@ -341,10 +351,10 @@ pub fn create_main_window() -> HWND {
             &lv_cls,
             "",
             WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
-            166,
-            80,
-            760,
-            360,
+            198,
+            84,
+            980,
+            460,
             hwnd,
             IDC_LIST,
             font_ui,
@@ -353,14 +363,14 @@ pub fn create_main_window() -> HWND {
         SendMessageW(lv, LVM_SETEXTENDEDLISTVIEWSTYLE, ex_style as usize, ex_style as isize);
         SendMessageW(lv, LVM_SETIMAGELIST, LVSIL_SMALL as usize, file_iml as isize);
 
-        lv_add_col(lv, 0, "File Name", 215);
-        lv_add_col(lv, 1, "Q", 24);
-        lv_add_col(lv, 2, "Size", 72);
-        lv_add_col(lv, 3, "Status", 70);
-        lv_add_col(lv, 4, "Time left", 78);
-        lv_add_col(lv, 5, "Transfer rate", 88);
-        lv_add_col(lv, 6, "Last Try...", 84);
-        lv_add_col(lv, 7, "Description", 125);
+        lv_add_col(lv, 0, "File Name", 300);
+        lv_add_col(lv, 1, "Q", 28);
+        lv_add_col(lv, 2, "Size", 92);
+        lv_add_col(lv, 3, "Status", 95);
+        lv_add_col(lv, 4, "Time left", 96);
+        lv_add_col(lv, 5, "Transfer rate", 110);
+        lv_add_col(lv, 6, "Last Try...", 108);
+        lv_add_col(lv, 7, "Description", 160);
 
         APP.with(|cell| {
             let mut opt = cell.borrow_mut();
@@ -501,7 +511,7 @@ pub fn layout_main_children(hwnd: HWND) {
         GetClientRect(hwnd, &mut rc);
         let cw = rc.right - rc.left;
         let ch = rc.bottom - rc.top;
-        let tb_h = 74;
+        let tb_h = 78;
 
         let (tb, cat_lbl, cat_close, tree, lv, show_cat) = APP.with(|cell| {
             let opt = cell.borrow();
@@ -519,13 +529,13 @@ pub fn layout_main_children(hwnd: HWND) {
         MoveWindow(tb, 0, 0, cw, tb_h, 1);
 
         let lv_w = if show_cat {
-            let cat_w = 154;
+            let cat_w = 186;
             ShowWindow(cat_lbl, SW_SHOW);
             ShowWindow(cat_close, SW_SHOW);
             ShowWindow(tree, SW_SHOW);
-            MoveWindow(cat_lbl, 8, tb_h + 7, cat_w - 24, 17, 1);
-            MoveWindow(cat_close, 6 + cat_w - 17, tb_h + 6, 16, 16, 1);
-            MoveWindow(tree, 6, tb_h + 25, cat_w, (ch - tb_h - 31).max(40), 1);
+            MoveWindow(cat_lbl, 8, tb_h + 7, cat_w - 26, 20, 1);
+            MoveWindow(cat_close, 6 + cat_w - 18, tb_h + 7, 17, 17, 1);
+            MoveWindow(tree, 6, tb_h + 29, cat_w, (ch - tb_h - 35).max(40), 1);
             let lw = (cw - cat_w - 18).max(80);
             MoveWindow(lv, 6 + cat_w + 6, tb_h + 6, lw, (ch - tb_h - 12).max(40), 1);
             lw
@@ -539,7 +549,7 @@ pub fn layout_main_children(hwnd: HWND) {
         };
 
         // Auto-fit Description column so it NEVER clips or spawns a stray horizontal scrollbar!
-        let desc_w = (lv_w - 639).max(115);
+        let desc_w = (lv_w - 835).max(140);
         SendMessageW(lv, LVM_SETCOLUMNWIDTH, 7, desc_w as isize);
     }
 }
@@ -580,11 +590,11 @@ unsafe extern "system" fn flat_close_proc(
 }
 
 pub fn refresh_main_list() {
-    let (lv, tb, rows_data, displayed_ids) = APP.with(|cell| {
+    let (lv, tb, new_rows, prev_rows) = APP.with(|cell| {
         let mut opt = cell.borrow_mut();
         let app = opt.as_mut().unwrap();
         let ids = app.sorted_filtered_ids();
-        let mut rows = Vec::with_capacity(ids.len());
+        let mut rows: Vec<(Uuid, [String; 8], i32, i32)> = Vec::with_capacity(ids.len());
         for id in &ids {
             if let Some(d) = app.downloads.iter().find(|x| x.id == *id) {
                 let ficon = file_icon_kind_for(&d.file_name) as i32;
@@ -602,37 +612,65 @@ pub fn refresh_main_list() {
                     String::new()
                 };
                 rows.push((
-                    d.file_name.clone(),
+                    *id,
+                    [
+                        d.file_name.clone(),
+                        String::new(),
+                        size_txt,
+                        status_txt,
+                        eta_txt,
+                        rate_txt,
+                        d.last_try_short(),
+                        d.description.clone(),
+                    ],
                     ficon,
                     qicon,
-                    size_txt,
-                    status_txt,
-                    eta_txt,
-                    rate_txt,
-                    d.last_try_short(),
-                    d.description.clone(),
                 ));
             }
         }
-        app.displayed_ids = ids.clone();
-        (app.list_hwnd, app.toolbar_hwnd, rows, ids)
+        let prev = std::mem::replace(&mut app.last_list_rows, rows.clone());
+        app.displayed_ids = ids;
+        (app.list_hwnd, app.toolbar_hwnd, rows, prev)
     });
-    let _ = displayed_ids;
 
     unsafe {
-        SendMessageW(lv, LVM_DELETEALLITEMS, 0, 0);
-        for (idx, row) in rows_data.iter().enumerate() {
-            let r = idx as i32;
-            lv_insert_row(lv, r, &row.0, row.1);
-            lv_set_subitem(lv, r, 1, "", row.2);
-            lv_set_subitem(lv, r, 2, &row.3, -2);
-            lv_set_subitem(lv, r, 3, &row.4, -2);
-            lv_set_subitem(lv, r, 4, &row.5, -2);
-            lv_set_subitem(lv, r, 5, &row.6, -2);
-            lv_set_subitem(lv, r, 6, &row.7, -2);
-            lv_set_subitem(lv, r, 7, &row.8, -2);
+        let same_shape = prev_rows.len() == new_rows.len()
+            && prev_rows
+                .iter()
+                .zip(new_rows.iter())
+                .all(|(a, b)| a.0 == b.0);
+
+        if same_shape {
+            // Zero-flicker in-place cell diffing: never deletes rows on progress ticks!
+            for (idx, (old, new)) in prev_rows.iter().zip(new_rows.iter()).enumerate() {
+                let r = idx as i32;
+                for col in 0..8usize {
+                    let img_changed = (col == 0 && old.2 != new.2) || (col == 1 && old.3 != new.3);
+                    if old.1[col] != new.1[col] || img_changed {
+                        let img = match col {
+                            0 => new.2,
+                            1 => new.3,
+                            _ => -2,
+                        };
+                        lv_set_subitem(lv, r, col as i32, &new.1[col], img);
+                    }
+                }
+            }
+        } else {
+            SendMessageW(lv, WM_SETREDRAW, 0, 0);
+            SendMessageW(lv, LVM_DELETEALLITEMS, 0, 0);
+            for (idx, (_id, cols, ficon, qicon)) in new_rows.iter().enumerate() {
+                let r = idx as i32;
+                lv_insert_row(lv, r, &cols[0], *ficon);
+                lv_set_subitem(lv, r, 1, &cols[1], *qicon);
+                for col in 2..8usize {
+                    lv_set_subitem(lv, r, col as i32, &cols[col], -2);
+                }
+            }
+            SendMessageW(lv, WM_SETREDRAW, 1, 0);
+            InvalidateRect(lv, null(), 0);
+            InvalidateRect(tb, null(), 0);
         }
-        InvalidateRect(tb, null(), 0);
     }
 }
 
@@ -710,7 +748,7 @@ unsafe extern "system" fn toolbar_proc(
                     );
                     let mut tr = RECT {
                         left: br.left,
-                        top: br.bottom - 19,
+                        top: br.bottom - 22,
                         right: br.right + if spec.has_dropdown { -8 } else { 0 },
                         bottom: br.bottom - 2,
                     };
@@ -1107,8 +1145,8 @@ unsafe extern "system" fn main_wnd_proc(
     match msg {
         WM_GETMINMAXINFO => {
             let mmi = lparam as *mut MINMAXINFO;
-            (*mmi).ptMinTrackSize.x = 760;
-            (*mmi).ptMinTrackSize.y = 380;
+            (*mmi).ptMinTrackSize.x = 860;
+            (*mmi).ptMinTrackSize.y = 440;
             0
         }
         WM_SIZE => {
@@ -1243,6 +1281,7 @@ unsafe extern "system" fn main_wnd_proc(
             }
 
             for req in captures {
+                let clean_name = req.filename.as_deref().and_then(sanitize_filename_basename);
                 let show_dlg = APP.with(|c| {
                     c.borrow().as_ref().map(|a| a.settings.downloads.show_start_dialog).unwrap_or(true)
                 });
@@ -1250,7 +1289,7 @@ unsafe extern "system" fn main_wnd_proc(
                     open_download_info_window(
                         hwnd,
                         req.url,
-                        req.filename,
+                        clean_name,
                         req.referer,
                         req.user_agent,
                         req.cookies,
@@ -1261,7 +1300,7 @@ unsafe extern "system" fn main_wnd_proc(
                     let id_opt = APP.with(|cell| {
                         let mut opt = cell.borrow_mut();
                         let app = opt.as_mut().unwrap();
-                        let fname = req.filename.unwrap_or_else(|| crate::engine::extract_filename(None, &req.url));
+                        let fname = clean_name.unwrap_or_else(|| crate::engine::extract_filename(None, &req.url));
                         let cat = crate::model::detect_category(&fname, &app.settings);
                         let path = app.settings.dir_for_category(&cat).join(&fname);
                         let item = app.create_download_item(
@@ -1316,8 +1355,16 @@ unsafe extern "system" fn main_wnd_proc(
             0
         }
         WM_CLOSE => {
+            let mut wr: RECT = std::mem::zeroed();
+            windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut wr);
+            let cur_w = wr.right - wr.left;
+            let cur_h = wr.bottom - wr.top;
             APP.with(|cell| {
-                if let Some(app) = cell.borrow().as_ref() {
+                if let Some(app) = cell.borrow_mut().as_mut() {
+                    if cur_w >= 860 && cur_h >= 440 {
+                        app.settings.general.main_win_w = cur_w;
+                        app.settings.general.main_win_h = cur_h;
+                    }
                     app.save_all();
                 }
             });

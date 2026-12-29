@@ -14,8 +14,9 @@ use windows_sys::Win32::UI::Controls::{
     TVIF_SELECTEDIMAGE, TVIF_TEXT, TVINSERTSTRUCTW, TVI_LAST, TVM_INSERTITEMW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, GetWindowTextLengthW, GetWindowTextW, SendMessageW, SetWindowTextW, HMENU,
-    WM_SETFONT,
+    CreateWindowExW, GetWindowTextLengthW, GetWindowTextW, SendMessageW, SetForegroundWindow,
+    SetWindowPos, SetWindowTextW, ShowWindow, HMENU, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SW_SHOW, WM_SETFONT,
 };
 
 pub const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
@@ -229,4 +230,104 @@ pub fn fill_vertical_band(hdc: HDC, rect: &RECT, top: (u8, u8, u8), mid: (u8, u8
 
 pub fn get_hwnd_from_ptr(h: HWND) -> bool {
     !h.is_null()
+}
+
+pub fn center_rect(w: i32, h: i32) -> (i32, i32) {
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetSystemMetrics(n_index: i32) -> i32;
+        }
+        let sw = unsafe { GetSystemMetrics(0) }.max(800);
+        let sh = unsafe { GetSystemMetrics(1) }.max(600);
+        (((sw - w) / 2).max(20), ((sh - h) / 2).max(20))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (w, h);
+        (160, 120)
+    }
+}
+
+pub fn bring_window_to_front(hwnd: HWND) {
+    if hwnd.is_null() {
+        return;
+    }
+    #[cfg(windows)]
+    unsafe {
+        #[link(name = "user32")]
+        extern "system" {
+            fn IsIconic(hwnd: HWND) -> i32;
+            fn GetForegroundWindow() -> HWND;
+            fn GetWindowThreadProcessId(hwnd: HWND, pid: *mut u32) -> u32;
+            fn AttachThreadInput(id_attach: u32, id_attach_to: u32, f_attach: i32) -> i32;
+            fn BringWindowToTop(hwnd: HWND) -> i32;
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentThreadId() -> u32;
+        }
+
+        const SW_RESTORE: i32 = 9;
+        let hwnd_topmost = (-1isize) as HWND;
+        let hwnd_notopmost = (-2isize) as HWND;
+
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            ShowWindow(hwnd, SW_SHOW);
+        }
+
+        let fg = GetForegroundWindow();
+        let fg_tid = if !fg.is_null() {
+            GetWindowThreadProcessId(fg, null_mut())
+        } else {
+            0
+        };
+        let cur_tid = GetCurrentThreadId();
+        let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+
+        SetWindowPos(
+            hwnd,
+            hwnd_topmost,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
+        SetWindowPos(
+            hwnd,
+            hwnd_notopmost,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd);
+
+        if attached {
+            AttachThreadInput(cur_tid, fg_tid, 0);
+        }
+    }
+}
+
+pub fn sanitize_filename_basename(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let name = std::path::Path::new(trimmed)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| trimmed.to_string());
+    let cleaned = name.trim().to_string();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
 }

@@ -2,10 +2,11 @@ use crate::model::{
     format_eta, format_rate, format_size_3dec, CompletionOptions, DownloadStatus, ShutdownMode,
 };
 use crate::ui::main_win::refresh_main_list;
-use crate::ui::state::{ProgressWinState, APP, BG_BRUSH};
+use crate::ui::state::{ProgressWinState, APP, BG_BRUSH, TAB_BG_BRUSH, WHITE_BRUSH};
 use crate::ui::win32_util::{
-    create_child, draw_rect_border, fill_solid, fill_vertical_band, get_hinstance, get_window_text,
-    lv_add_col, lv_insert_row, lv_set_subitem, rgb, set_window_text, to_wide,
+    bring_window_to_front, center_rect, create_child, draw_rect_border, fill_solid,
+    fill_vertical_band, get_hinstance, get_window_text, lv_add_col, lv_insert_row, lv_set_subitem,
+    rgb, set_window_text, to_wide,
 };
 use std::ptr::{null, null_mut};
 use uuid::Uuid;
@@ -35,6 +36,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 const BST_UNCHECKED: u32 = 0;
 const BST_CHECKED: u32 = 1;
 const SS_CENTER: u32 = 0x01;
+const WM_SETREDRAW: u32 = 0x000B;
+const LVM_GETITEMCOUNT: u32 = 0x1004;
 
 const IDC_PW_TAB: usize = 3001;
 const IDC_PW_DETAILS: usize = 3002;
@@ -135,20 +138,22 @@ pub fn open_progress_window(id: Uuid) {
             return;
         };
 
+        let (wx, wy) = center_rect(680, 556);
         let hwnd = CreateWindowExW(
             0,
             cls.as_ptr(),
             to_wide(&title).as_ptr(),
             WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-            220,
-            160,
-            580,
-            476,
-            owner,
+            wx,
+            wy,
+            680,
+            556,
+            null_mut(),
             null_mut(),
             hinst,
             null_mut(),
         );
+        let _ = owner;
         SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, icon_sm as isize);
 
         let boxed = Box::into_raw(Box::new(id));
@@ -156,7 +161,7 @@ pub fn open_progress_window(id: Uuid) {
 
         // Native SysTabControl32 (Download status | Speed Limiter | Options on completion)
         let tab_cls = cstr_to_string(WC_TABCONTROLW);
-        let tab_ctrl = create_child(0, &tab_cls, "", WS_CHILD | WS_VISIBLE, 10, 8, 544, 162, hwnd, IDC_PW_TAB, font);
+        let tab_ctrl = create_child(0, &tab_cls, "", WS_CHILD | WS_VISIBLE, 12, 10, 640, 192, hwnd, IDC_PW_TAB, font);
         for (idx, lbl) in ["Download status", "Speed Limiter", "Options on completion"].iter().enumerate() {
             let mut w = to_wide(lbl);
             let mut ti: TCITEMW = std::mem::zeroed();
@@ -165,58 +170,58 @@ pub fn open_progress_window(id: Uuid) {
             SendMessageW(tab_ctrl, TCM_INSERTITEMW, idx, &ti as *const TCITEMW as isize);
         }
 
-        // White recessed status card (Screenshot #5)
+        // White recessed status card
         let card_hwnd = CreateWindowExW(
             0,
             cls_card.as_ptr(),
             null(),
             WS_CHILD | WS_VISIBLE,
-            18,
-            34,
-            528,
-            130,
+            20,
+            40,
+            624,
+            154,
             hwnd,
             null_mut(),
             hinst,
             null_mut(),
         );
 
-        let url_lbl = create_child(0, "STATIC", &url, WS_CHILD | WS_VISIBLE, 12, 6, 504, 16, card_hwnd, 0, font);
-        create_child(0, "STATIC", "Status", WS_CHILD | WS_VISIBLE, 12, 24, 98, 16, card_hwnd, 0, font);
-        let status_lbl = create_child(0, "STATIC", "Connecting...", WS_CHILD | WS_VISIBLE, 114, 24, 390, 16, card_hwnd, 9901, font);
-        create_child(0, "STATIC", "File size", WS_CHILD | WS_VISIBLE, 12, 42, 98, 16, card_hwnd, 0, font);
-        let size_lbl = create_child(0, "STATIC", "Unknown", WS_CHILD | WS_VISIBLE, 114, 42, 390, 16, card_hwnd, 0, font);
-        create_child(0, "STATIC", "Downloaded", WS_CHILD | WS_VISIBLE, 12, 58, 98, 16, card_hwnd, 0, font);
-        let dl_lbl = create_child(0, "STATIC", "0 B", WS_CHILD | WS_VISIBLE, 114, 58, 390, 16, card_hwnd, 0, font);
-        create_child(0, "STATIC", "Transfer rate", WS_CHILD | WS_VISIBLE, 12, 74, 98, 16, card_hwnd, 0, font);
-        let rate_lbl = create_child(0, "STATIC", "", WS_CHILD | WS_VISIBLE, 114, 74, 390, 16, card_hwnd, 0, font);
-        create_child(0, "STATIC", "Time left", WS_CHILD | WS_VISIBLE, 12, 90, 98, 16, card_hwnd, 0, font);
-        let eta_lbl = create_child(0, "STATIC", "", WS_CHILD | WS_VISIBLE, 114, 90, 390, 16, card_hwnd, 0, font);
-        create_child(0, "STATIC", "Resume capability", WS_CHILD | WS_VISIBLE, 12, 106, 130, 16, card_hwnd, 0, font);
-        let resume_lbl = create_child(0, "STATIC", "Yes", WS_CHILD | WS_VISIBLE, 184, 106, 180, 16, card_hwnd, 0, font);
+        let url_lbl = create_child(0, "STATIC", &url, WS_CHILD | WS_VISIBLE, 14, 8, 596, 18, card_hwnd, 0, font);
+        create_child(0, "STATIC", "Status", WS_CHILD | WS_VISIBLE, 14, 28, 128, 18, card_hwnd, 0, font);
+        let status_lbl = create_child(0, "STATIC", "Connecting...", WS_CHILD | WS_VISIBLE, 148, 28, 460, 18, card_hwnd, 9901, font);
+        create_child(0, "STATIC", "File size", WS_CHILD | WS_VISIBLE, 14, 48, 128, 18, card_hwnd, 0, font);
+        let size_lbl = create_child(0, "STATIC", "Unknown", WS_CHILD | WS_VISIBLE, 148, 48, 460, 18, card_hwnd, 0, font);
+        create_child(0, "STATIC", "Downloaded", WS_CHILD | WS_VISIBLE, 14, 68, 128, 18, card_hwnd, 0, font);
+        let dl_lbl = create_child(0, "STATIC", "0 B", WS_CHILD | WS_VISIBLE, 148, 68, 460, 18, card_hwnd, 0, font);
+        create_child(0, "STATIC", "Transfer rate", WS_CHILD | WS_VISIBLE, 14, 88, 128, 18, card_hwnd, 0, font);
+        let rate_lbl = create_child(0, "STATIC", "", WS_CHILD | WS_VISIBLE, 148, 88, 460, 18, card_hwnd, 0, font);
+        create_child(0, "STATIC", "Time left", WS_CHILD | WS_VISIBLE, 14, 108, 128, 18, card_hwnd, 0, font);
+        let eta_lbl = create_child(0, "STATIC", "", WS_CHILD | WS_VISIBLE, 148, 108, 460, 18, card_hwnd, 0, font);
+        create_child(0, "STATIC", "Resume capability", WS_CHILD | WS_VISIBLE, 14, 128, 150, 18, card_hwnd, 0, font);
+        let resume_lbl = create_child(0, "STATIC", "Yes", WS_CHILD | WS_VISIBLE, 196, 128, 180, 18, card_hwnd, 0, font);
         let _ = url_lbl;
 
         // Speed Limiter tab controls (hidden initially)
-        let sl_check = create_child(0, "BUTTON", "Turn on Speed Limiter", WS_CHILD | BS_AUTOCHECKBOX as u32, 26, 44, 220, 20, hwnd, IDC_PW_SL_CHK, font);
+        let sl_check = create_child(0, "BUTTON", "Turn on Speed Limiter", WS_CHILD | BS_AUTOCHECKBOX as u32, 32, 54, 240, 22, hwnd, IDC_PW_SL_CHK, font);
         SendMessageW(sl_check, BM_SETCHECK, if sl.enabled { BST_CHECKED } else { BST_UNCHECKED } as usize, 0);
-        let sl_lbl = create_child(0, "STATIC", "Maximum download speed:", WS_CHILD, 26, 76, 160, 18, hwnd, 0, font);
-        let sl_edit = create_child(0, "EDIT", &sl.max_kb_per_sec.to_string(), WS_CHILD | WS_BORDER | ES_AUTOHSCROLL as u32, 190, 73, 84, 22, hwnd, IDC_PW_SL_EDIT, font);
-        let sl_unit = create_child(0, "STATIC", "KBytes/sec", WS_CHILD, 282, 76, 90, 18, hwnd, 0, font);
-        let sl_rem = create_child(0, "BUTTON", "Remember settings for this file", WS_CHILD | BS_AUTOCHECKBOX as u32, 26, 108, 260, 20, hwnd, IDC_PW_SL_REM, font);
+        let sl_lbl = create_child(0, "STATIC", "Maximum download speed:", WS_CHILD, 32, 92, 196, 20, hwnd, 0, font);
+        let sl_edit = create_child(0, "EDIT", &sl.max_kb_per_sec.to_string(), WS_CHILD | WS_BORDER | ES_AUTOHSCROLL as u32, 232, 88, 96, 26, hwnd, IDC_PW_SL_EDIT, font);
+        let sl_unit = create_child(0, "STATIC", "KBytes/sec", WS_CHILD, 336, 92, 100, 20, hwnd, 0, font);
+        let sl_rem = create_child(0, "BUTTON", "Remember settings for this file", WS_CHILD | BS_AUTOCHECKBOX as u32, 32, 130, 290, 22, hwnd, IDC_PW_SL_REM, font);
         SendMessageW(sl_rem, BM_SETCHECK, if sl.remember_for_file { BST_CHECKED } else { BST_UNCHECKED } as usize, 0);
         EnableWindow(sl_edit, if sl.enabled { 1 } else { 0 });
 
         // Completion tab controls (hidden initially)
-        let cp_dlg = create_child(0, "BUTTON", "Show Download Complete dialog", WS_CHILD | BS_AUTOCHECKBOX as u32, 26, 38, 260, 19, hwnd, IDC_PW_CP_DLG, font);
+        let cp_dlg = create_child(0, "BUTTON", "Show Download Complete dialog", WS_CHILD | BS_AUTOCHECKBOX as u32, 32, 48, 300, 22, hwnd, IDC_PW_CP_DLG, font);
         SendMessageW(cp_dlg, BM_SETCHECK, if cp.show_complete_dialog { BST_CHECKED } else { BST_UNCHECKED } as usize, 0);
-        let cp_open_file = create_child(0, "BUTTON", "Open file when download completes", WS_CHILD | BS_AUTOCHECKBOX as u32, 26, 59, 260, 19, hwnd, IDC_PW_CP_FILE, font);
+        let cp_open_file = create_child(0, "BUTTON", "Open file when download completes", WS_CHILD | BS_AUTOCHECKBOX as u32, 32, 74, 300, 22, hwnd, IDC_PW_CP_FILE, font);
         SendMessageW(cp_open_file, BM_SETCHECK, if cp.open_file { BST_CHECKED } else { BST_UNCHECKED } as usize, 0);
-        let cp_open_dir = create_child(0, "BUTTON", "Open folder when download completes", WS_CHILD | BS_AUTOCHECKBOX as u32, 26, 80, 260, 19, hwnd, IDC_PW_CP_DIR, font);
+        let cp_open_dir = create_child(0, "BUTTON", "Open folder when download completes", WS_CHILD | BS_AUTOCHECKBOX as u32, 32, 100, 300, 22, hwnd, IDC_PW_CP_DIR, font);
         SendMessageW(cp_open_dir, BM_SETCHECK, if cp.open_folder { BST_CHECKED } else { BST_UNCHECKED } as usize, 0);
-        let cp_exit = create_child(0, "BUTTON", "Exit Velocity when done", WS_CHILD | BS_AUTOCHECKBOX as u32, 26, 101, 220, 19, hwnd, IDC_PW_CP_EXIT, font);
+        let cp_exit = create_child(0, "BUTTON", "Exit Velocity when done", WS_CHILD | BS_AUTOCHECKBOX as u32, 32, 126, 260, 22, hwnd, IDC_PW_CP_EXIT, font);
         SendMessageW(cp_exit, BM_SETCHECK, if cp.exit_app { BST_CHECKED } else { BST_UNCHECKED } as usize, 0);
-        let cp_shut_lbl = create_child(0, "STATIC", "Turn off computer when done:", WS_CHILD, 26, 126, 175, 18, hwnd, 0, font);
-        let cp_shut_combo = create_child(0, "COMBOBOX", "", WS_CHILD | CBS_DROPDOWNLIST as u32, 206, 123, 120, 120, hwnd, IDC_PW_CP_SHUT, font);
+        let cp_shut_lbl = create_child(0, "STATIC", "Turn off computer when done:", WS_CHILD, 32, 158, 210, 20, hwnd, 0, font);
+        let cp_shut_combo = create_child(0, "COMBOBOX", "", WS_CHILD | CBS_DROPDOWNLIST as u32, 246, 154, 140, 140, hwnd, IDC_PW_CP_SHUT, font);
         for s in ["Do nothing", "Sleep", "Hibernate", "Shut down"] {
             SendMessageW(cp_shut_combo, CB_ADDSTRING, 0, to_wide(s).as_ptr() as isize);
         }
@@ -230,24 +235,24 @@ pub fn open_progress_window(id: Uuid) {
 
         // Native Windows green progress bar!
         let pb_cls = cstr_to_string(PROGRESS_CLASSW);
-        let pbar_hwnd = create_child(0, &pb_cls, "", WS_CHILD | WS_VISIBLE, 10, 176, 544, 18, hwnd, 0, font);
+        let pbar_hwnd = create_child(0, &pb_cls, "", WS_CHILD | WS_VISIBLE, 12, 210, 640, 22, hwnd, 0, font);
         SendMessageW(pbar_hwnd, PBM_SETRANGE32, 0, 1000);
 
         // Buttons row
-        let details_btn = create_child(0, "BUTTON", "<< Hide details", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 10, 204, 146, 26, hwnd, IDC_PW_DETAILS, font);
-        let pause_btn = create_child(0, "BUTTON", "Pause", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 326, 204, 108, 26, hwnd, IDC_PW_PAUSE, font);
-        let cancel_btn = create_child(0, "BUTTON", "Cancel", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 446, 204, 108, 26, hwnd, IDC_PW_CANCEL, font);
+        let details_btn = create_child(0, "BUTTON", "<< Hide details", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 12, 242, 164, 30, hwnd, IDC_PW_DETAILS, font);
+        let pause_btn = create_child(0, "BUTTON", "Pause", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 408, 242, 116, 30, hwnd, IDC_PW_PAUSE, font);
+        let cancel_btn = create_child(0, "BUTTON", "Cancel", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 536, 242, 116, 30, hwnd, IDC_PW_CANCEL, font);
 
-        // Details section: caption + glossy blue/red segbar + shaded connection ListView (Screenshot #5)
+        // Details section: caption + glossy blue/red segbar + shaded connection ListView
         let seg_caption = create_child(
             0,
             "STATIC",
             "Start positions and download progress by connections",
             WS_CHILD | WS_VISIBLE | SS_CENTER as u32,
-            10,
-            240,
-            544,
-            18,
+            12,
+            282,
+            640,
+            20,
             hwnd,
             0,
             font,
@@ -257,10 +262,10 @@ pub fn open_progress_window(id: Uuid) {
             cls_seg.as_ptr(),
             null(),
             WS_CHILD | WS_VISIBLE,
-            10,
-            260,
-            544,
-            16,
+            12,
+            306,
+            640,
+            20,
             hwnd,
             null_mut(),
             hinst,
@@ -275,10 +280,10 @@ pub fn open_progress_window(id: Uuid) {
             &lv_cls,
             "",
             WS_CHILD | WS_VISIBLE | WS_BORDER | LVS_REPORT,
-            10,
-            282,
-            544,
-            148,
+            12,
+            332,
+            640,
+            176,
             hwnd,
             0,
             font,
@@ -288,9 +293,9 @@ pub fn open_progress_window(id: Uuid) {
         let shade = rgb(198, 192, 204);
         SendMessageW(seg_list, LVM_SETBKCOLOR, 0, shade as isize);
         SendMessageW(seg_list, LVM_SETTEXTBKCOLOR, 0, shade as isize);
-        lv_add_col(seg_list, 0, "N.", 40);
-        lv_add_col(seg_list, 1, "Downloaded", 104);
-        lv_add_col(seg_list, 2, "Info", 376);
+        lv_add_col(seg_list, 0, "N.", 48);
+        lv_add_col(seg_list, 1, "Downloaded", 128);
+        lv_add_col(seg_list, 2, "Info", 444);
 
         APP.with(|c| {
             let mut opt = c.borrow_mut();
@@ -328,21 +333,93 @@ pub fn open_progress_window(id: Uuid) {
                     cp_shut_combo,
                     show_details: true,
                     current_tab: 0,
+                    last_title: title.clone(),
+                    last_status: "Connecting...".to_string(),
+                    last_size: "Unknown".to_string(),
+                    last_dl: "0 B".to_string(),
+                    last_rate: String::new(),
+                    last_eta: String::new(),
+                    last_resume: "Yes".to_string(),
+                    last_pause_btn: "Pause".to_string(),
+                    last_pct_pos: -1,
+                    last_downloaded: u64::MAX,
+                    last_seg_rows: Vec::new(),
                 },
             );
         });
 
         refresh_progress_window(id);
         ShowWindow(hwnd, SW_SHOW);
+        bring_window_to_front(hwnd);
     }
 }
 
 pub fn refresh_progress_window(id: Uuid) {
     let data = APP.with(|c| {
-        let opt = c.borrow();
-        let a = opt.as_ref()?;
-        let pw = a.progress_wins.get(&id)?;
-        let d = a.downloads.iter().find(|x| x.id == id)?;
+        let mut opt = c.borrow_mut();
+        let a = opt.as_mut()?;
+        let d = a.downloads.iter().find(|x| x.id == id)?.clone();
+        let pw = a.progress_wins.get_mut(&id)?;
+
+        let title = d.window_title();
+        let status_txt = match &d.status {
+            DownloadStatus::Connecting => "Connecting...".to_string(),
+            DownloadStatus::Downloading => "Receiving data...".to_string(),
+            DownloadStatus::Paused => "Paused".to_string(),
+            DownloadStatus::Queued => "Queued".to_string(),
+            DownloadStatus::Complete => "Download complete".to_string(),
+            DownloadStatus::Error(e) => e.clone(),
+        };
+        let size_txt = d.total_size.map(format_size_3dec).unwrap_or_else(|| "Unknown".to_string());
+        let dl_txt = match d.total_size {
+            Some(total) if total > 0 => {
+                let pct = (d.downloaded as f64 / total as f64 * 100.0).min(100.0);
+                format!("{} ( {:.2} % )", format_size_3dec(d.downloaded), pct)
+            }
+            _ => format_size_3dec(d.downloaded),
+        };
+        let rate_txt = if d.status.is_active() {
+            format_rate(d.transfer_rate_bps)
+        } else {
+            String::new()
+        };
+        let eta_txt = if d.status.is_active() {
+            d.eta_secs.map(format_eta).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let resume_txt = if d.resume_capable { "Yes" } else { "No" }.to_string();
+        let pause_txt = if d.status.is_active() {
+            "Pause"
+        } else if d.status == DownloadStatus::Complete {
+            "Close"
+        } else {
+            "Resume"
+        }
+        .to_string();
+        let pct_pos = (d.percent() * 1000.0).round() as i32;
+        let seg_rows: Vec<(String, String, String)> = d
+            .segments
+            .iter()
+            .map(|seg| (seg.id.to_string(), format_size_3dec(seg.downloaded), seg.info.clone()))
+            .collect();
+
+        let title_chg = (pw.last_title != title).then(|| { pw.last_title = title.clone(); title });
+        let status_chg = (pw.last_status != status_txt).then(|| { pw.last_status = status_txt.clone(); status_txt });
+        let size_chg = (pw.last_size != size_txt).then(|| { pw.last_size = size_txt.clone(); size_txt });
+        let dl_chg = (pw.last_dl != dl_txt).then(|| { pw.last_dl = dl_txt.clone(); dl_txt });
+        let rate_chg = (pw.last_rate != rate_txt).then(|| { pw.last_rate = rate_txt.clone(); rate_txt });
+        let eta_chg = (pw.last_eta != eta_txt).then(|| { pw.last_eta = eta_txt.clone(); eta_txt });
+        let resume_chg = (pw.last_resume != resume_txt).then(|| { pw.last_resume = resume_txt.clone(); resume_txt });
+        let pause_chg = (pw.last_pause_btn != pause_txt).then(|| { pw.last_pause_btn = pause_txt.clone(); pause_txt });
+        let pos_chg = (pw.last_pct_pos != pct_pos).then(|| { pw.last_pct_pos = pct_pos; pct_pos });
+        let seg_changed = pw.last_seg_rows != seg_rows;
+        let bar_changed = pw.last_downloaded != d.downloaded || seg_changed;
+        if bar_changed {
+            pw.last_downloaded = d.downloaded;
+        }
+        let prev_segs = std::mem::replace(&mut pw.last_seg_rows, seg_rows.clone());
+
         Some((
             pw.hwnd,
             pw.status_lbl,
@@ -355,15 +432,19 @@ pub fn refresh_progress_window(id: Uuid) {
             pw.pause_btn,
             pw.seg_bar,
             pw.seg_list,
-            d.window_title(),
-            d.status.clone(),
-            d.total_size,
-            d.downloaded,
-            d.transfer_rate_bps,
-            d.eta_secs,
-            d.resume_capable,
-            d.percent(),
-            d.segments.clone(),
+            title_chg,
+            status_chg,
+            size_chg,
+            dl_chg,
+            rate_chg,
+            eta_chg,
+            resume_chg,
+            pause_chg,
+            pos_chg,
+            bar_changed,
+            seg_changed,
+            prev_segs,
+            seg_rows,
         ))
     });
     let Some((
@@ -378,73 +459,58 @@ pub fn refresh_progress_window(id: Uuid) {
         pause_btn,
         seg_bar,
         seg_list,
-        title,
-        status,
-        total_size,
-        downloaded,
-        rate,
-        eta,
-        resume_cap,
-        pct_f,
-        segs,
+        title_chg,
+        status_chg,
+        size_chg,
+        dl_chg,
+        rate_chg,
+        eta_chg,
+        resume_chg,
+        pause_chg,
+        pos_chg,
+        bar_changed,
+        seg_changed,
+        prev_segs,
+        seg_rows,
     )) = data
     else {
         return;
     };
 
     unsafe {
-        set_window_text(hwnd, &title);
-        let status_txt = match &status {
-            DownloadStatus::Connecting => "Connecting...",
-            DownloadStatus::Downloading => "Receiving data...",
-            DownloadStatus::Paused => "Paused",
-            DownloadStatus::Queued => "Queued",
-            DownloadStatus::Complete => "Download complete",
-            DownloadStatus::Error(e) => e.as_str(),
-        };
-        set_window_text(status_lbl, status_txt);
-        set_window_text(
-            size_lbl,
-            &total_size.map(format_size_3dec).unwrap_or_else(|| "Unknown".to_string()),
-        );
-        let dl_txt = match total_size {
-            Some(total) if total > 0 => {
-                let pct = (downloaded as f64 / total as f64 * 100.0).min(100.0);
-                format!("{} ( {:.2} % )", format_size_3dec(downloaded), pct)
-            }
-            _ => format_size_3dec(downloaded),
-        };
-        set_window_text(dl_lbl, &dl_txt);
-        let rate_txt = if status.is_active() {
-            format_rate(rate)
-        } else {
-            String::new()
-        };
-        set_window_text(rate_lbl, &rate_txt);
-        set_window_text(
-            eta_lbl,
-            &if status.is_active() { eta.map(format_eta).unwrap_or_default() } else { String::new() },
-        );
-        set_window_text(resume_lbl, if resume_cap { "Yes" } else { "No" });
-        SendMessageW(pbar, PBM_SETPOS, (pct_f * 1000.0).round() as usize, 0);
-        set_window_text(
-            pause_btn,
-            if status.is_active() {
-                "Pause"
-            } else if status == DownloadStatus::Complete {
-                "Close"
-            } else {
-                "Resume"
-            },
-        );
-        InvalidateRect(seg_bar, null(), 0);
+        if let Some(t) = title_chg { set_window_text(hwnd, &t); }
+        if let Some(t) = status_chg { set_window_text(status_lbl, &t); }
+        if let Some(t) = size_chg { set_window_text(size_lbl, &t); }
+        if let Some(t) = dl_chg { set_window_text(dl_lbl, &t); }
+        if let Some(t) = rate_chg { set_window_text(rate_lbl, &t); }
+        if let Some(t) = eta_chg { set_window_text(eta_lbl, &t); }
+        if let Some(t) = resume_chg { set_window_text(resume_lbl, &t); }
+        if let Some(t) = pause_chg { set_window_text(pause_btn, &t); }
+        if let Some(p) = pos_chg { SendMessageW(pbar, PBM_SETPOS, p as usize, 0); }
+        if bar_changed { InvalidateRect(seg_bar, null(), 0); }
 
-        SendMessageW(seg_list, LVM_DELETEALLITEMS, 0, 0);
-        for (idx, seg) in segs.iter().enumerate() {
-            let r = idx as i32;
-            lv_insert_row(seg_list, r, &seg.id.to_string(), -1);
-            lv_set_subitem(seg_list, r, 1, &format_size_3dec(seg.downloaded), -2);
-            lv_set_subitem(seg_list, r, 2, &seg.info, -2);
+        if seg_changed {
+            let cur_count = SendMessageW(seg_list, LVM_GETITEMCOUNT, 0, 0) as usize;
+            if cur_count != seg_rows.len() {
+                SendMessageW(seg_list, WM_SETREDRAW, 0, 0);
+                SendMessageW(seg_list, LVM_DELETEALLITEMS, 0, 0);
+                for (idx, (c0, c1, c2)) in seg_rows.iter().enumerate() {
+                    let r = idx as i32;
+                    lv_insert_row(seg_list, r, c0, -1);
+                    lv_set_subitem(seg_list, r, 1, c1, -2);
+                    lv_set_subitem(seg_list, r, 2, c2, -2);
+                }
+                SendMessageW(seg_list, WM_SETREDRAW, 1, 0);
+                InvalidateRect(seg_list, null(), 0);
+            } else {
+                // Zero-flicker in-place updates: never deletes/re-creates connection rows!
+                for (idx, (new_row, old_row)) in seg_rows.iter().zip(prev_segs.iter()).enumerate() {
+                    let r = idx as i32;
+                    if new_row.0 != old_row.0 { lv_set_subitem(seg_list, r, 0, &new_row.0, -2); }
+                    if new_row.1 != old_row.1 { lv_set_subitem(seg_list, r, 1, &new_row.1, -2); }
+                    if new_row.2 != old_row.2 { lv_set_subitem(seg_list, r, 2, &new_row.2, -2); }
+                }
+            }
         }
     }
 }
@@ -456,6 +522,7 @@ unsafe extern "system" fn white_card_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_ERASEBKGND => 1,
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
             let hdc = BeginPaint(hwnd, &mut ps);
@@ -471,7 +538,7 @@ unsafe extern "system" fn white_card_proc(
             let cid = windows_sys::Win32::UI::WindowsAndMessaging::GetDlgCtrlID(lparam as HWND);
             SetBkColor(hdc, rgb(255, 255, 255));
             SetTextColor(hdc, if cid == 9901 { rgb(0, 0, 235) } else { rgb(20, 20, 20) });
-            APP.with(|c| c.borrow().as_ref().map(|a| a.brush_white as LRESULT).unwrap_or(0))
+            WHITE_BRUSH.with(|b| b.get() as LRESULT)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
@@ -561,9 +628,9 @@ unsafe extern "system" fn progress_proc(
     match msg {
         WM_CTLCOLORSTATIC => {
             let hdc = wparam as HDC;
-            SetBkColor(hdc, rgb(240, 240, 240));
+            SetBkColor(hdc, rgb(249, 249, 249));
             SetTextColor(hdc, rgb(20, 20, 20));
-            BG_BRUSH.with(|b| b.get() as LRESULT)
+            TAB_BG_BRUSH.with(|b| b.get() as LRESULT)
         }
         WM_NOTIFY => {
             let hdr = &*(lparam as *const NMHDR);
@@ -571,29 +638,49 @@ unsafe extern "system" fn progress_proc(
                 let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Uuid;
                 if !ptr.is_null() {
                     let id = *ptr;
-                    APP.with(|c| {
+                    let handles = APP.with(|c| {
                         let mut opt = c.borrow_mut();
-                        let a = opt.as_mut().unwrap();
-                        if let Some(pw) = a.progress_wins.get_mut(&id) {
-                            let tab = SendMessageW(pw.tab_ctrl, TCM_GETCURSEL, 0, 0) as i32;
-                            pw.current_tab = tab;
-                            let s0 = if tab == 0 { SW_SHOW } else { SW_HIDE };
-                            let s1 = if tab == 1 { SW_SHOW } else { SW_HIDE };
-                            let s2 = if tab == 2 { SW_SHOW } else { SW_HIDE };
-                            ShowWindow(pw.card_hwnd, s0);
-                            ShowWindow(pw.sl_check, s1);
-                            ShowWindow(pw.sl_lbl, s1);
-                            ShowWindow(pw.sl_edit, s1);
-                            ShowWindow(pw.sl_unit, s1);
-                            ShowWindow(pw.sl_rem, s1);
-                            ShowWindow(pw.cp_dlg, s2);
-                            ShowWindow(pw.cp_open_file, s2);
-                            ShowWindow(pw.cp_open_dir, s2);
-                            ShowWindow(pw.cp_exit, s2);
-                            ShowWindow(pw.cp_shut_lbl, s2);
-                            ShowWindow(pw.cp_shut_combo, s2);
-                        }
+                        let a = opt.as_mut()?;
+                        let pw = a.progress_wins.get_mut(&id)?;
+                        Some((
+                            pw.tab_ctrl,
+                            pw.card_hwnd,
+                            pw.sl_check,
+                            pw.sl_lbl,
+                            pw.sl_edit,
+                            pw.sl_unit,
+                            pw.sl_rem,
+                            pw.cp_dlg,
+                            pw.cp_open_file,
+                            pw.cp_open_dir,
+                            pw.cp_exit,
+                            pw.cp_shut_lbl,
+                            pw.cp_shut_combo,
+                        ))
                     });
+                    if let Some((tab_ctrl, card_hwnd, sl_check, sl_lbl, sl_edit, sl_unit, sl_rem, cp_dlg, cp_open_file, cp_open_dir, cp_exit, cp_shut_lbl, cp_shut_combo)) = handles {
+                        let tab = SendMessageW(tab_ctrl, TCM_GETCURSEL, 0, 0) as i32;
+                        let s0 = if tab == 0 { SW_SHOW } else { SW_HIDE };
+                        let s1 = if tab == 1 { SW_SHOW } else { SW_HIDE };
+                        let s2 = if tab == 2 { SW_SHOW } else { SW_HIDE };
+                        ShowWindow(card_hwnd, s0);
+                        ShowWindow(sl_check, s1);
+                        ShowWindow(sl_lbl, s1);
+                        ShowWindow(sl_edit, s1);
+                        ShowWindow(sl_unit, s1);
+                        ShowWindow(sl_rem, s1);
+                        ShowWindow(cp_dlg, s2);
+                        ShowWindow(cp_open_file, s2);
+                        ShowWindow(cp_open_dir, s2);
+                        ShowWindow(cp_exit, s2);
+                        ShowWindow(cp_shut_lbl, s2);
+                        ShowWindow(cp_shut_combo, s2);
+                        APP.with(|c| {
+                            if let Some(pw) = c.borrow_mut().as_mut().and_then(|a| a.progress_wins.get_mut(&id)) {
+                                pw.current_tab = tab;
+                            }
+                        });
+                    }
                 }
             }
             0
@@ -625,30 +712,38 @@ unsafe extern "system" fn progress_proc(
                                 null_mut(),
                                 0,
                                 0,
-                                580,
-                                if pw.show_details { 476 } else { 270 },
+                                680,
+                                if pw.show_details { 556 } else { 314 },
                                 SWP_NOMOVE | SWP_NOZORDER,
                             );
                         }
                     });
                 }
                 IDC_PW_PAUSE => {
-                    APP.with(|c| {
+                    let close_now = APP.with(|c| {
                         let mut opt = c.borrow_mut();
                         let a = opt.as_mut().unwrap();
                         let st = a.downloads.iter().find(|d| d.id == id).map(|d| d.status.clone());
                         if let Some(s) = st {
                             if s.is_active() {
                                 a.manager.pause(id);
+                                false
                             } else if s == DownloadStatus::Complete {
-                                SendMessageW(hwnd, WM_CLOSE, 0, 0);
+                                true
                             } else {
                                 a.start_or_resume_id(id, false);
+                                false
                             }
+                        } else {
+                            false
                         }
                     });
-                    refresh_progress_window(id);
-                    refresh_main_list();
+                    if close_now {
+                        SendMessageW(hwnd, WM_CLOSE, 0, 0);
+                    } else {
+                        refresh_progress_window(id);
+                        refresh_main_list();
+                    }
                 }
                 IDC_PW_CANCEL => {
                     APP.with(|c| {

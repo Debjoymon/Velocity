@@ -18,6 +18,8 @@ let lastConfigAt = 0;
 
 // In-memory map mirrored to chrome.storage.session so MV3 service worker restarts stay seamless
 const tabMediaMap = new Map();
+const recentlyCaptured = new Map();
+const capturedDownloadIds = new Set();
 
 const MEDIA_EXT_RE = /\.(mp4|webm|mkv|m4v|mov|flv|avi|wmv|mp3|m4a|aac|ogg|opus|wav|flac|m3u8|mpd)(\?.*|#.*)?$/i;
 const STREAM_EXT_RE = /\.(m3u8|mpd)(\?.*|#.*)?$/i;
@@ -52,6 +54,12 @@ async function fetchBridgeConfig(force = false) {
       const data = await res.json();
       cachedConfig = { ...DEFAULT_CONFIG, ...data };
       lastConfigAt = now;
+      chrome.storage.local.set({
+        captureExtensions: cachedConfig.capture_extensions || [],
+        excludedSites: cachedConfig.excluded_sites || [],
+        bridgePanelEnabled: cachedConfig.panel_enabled !== false,
+        bridgePanelMinKb: cachedConfig.panel_min_kb || 100,
+      }).catch(() => {});
       return cachedConfig;
     }
   } catch {
@@ -110,18 +118,36 @@ async function getCookieHeader(targetUrl, referrerUrl) {
     .join("; ");
 }
 
-async function sendCapture({ url, filename = null, referrer = null }) {
+function isRecentlyCaptured(url) {
+  const now = Date.now();
+  for (const [k, ts] of recentlyCaptured.entries()) {
+    if (now - ts > 6000) recentlyCaptured.delete(k);
+  }
+  const prev = recentlyCaptured.get(url);
+  return typeof prev === "number" && now - prev < 4000;
+}
+
+function markCaptured(url) {
+  recentlyCaptured.set(url, Date.now());
+}
+
+async function sendCapture({ url, filename = null, referrer = null, skipDedup = false }) {
   if (!isHttpUrl(url)) return false;
+  if (!skipDedup && isRecentlyCaptured(url)) return true;
+
   const cookies = await getCookieHeader(url, referrer);
   const userAgent =
     typeof navigator !== "undefined" && navigator.userAgent
       ? navigator.userAgent
       : null;
 
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 2500);
   try {
     const resp = await fetch(`${BRIDGE}/capture`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      signal: ctrl.signal,
       body: JSON.stringify({
         url,
         filename: filename || null,
@@ -130,9 +156,15 @@ async function sendCapture({ url, filename = null, referrer = null }) {
         cookies,
       }),
     });
-    return resp.ok;
+    if (resp.ok) {
+      markCaptured(url);
+      return true;
+    }
+    return false;
   } catch {
     return false;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -266,29 +298,57 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   }
 });
 
-// Intercept browser downloads with full cookies + referrer + User-Agent
-chrome.downloads.onCreated.addListener(async (item) => {
-  if (!item || !item.url) return;
+// Intercept browser downloads immediately (pause synchronously before async IPC!)
+async function handleBrowserDownload(item, isFallback = false) {
+  if (!item || typeof item.id !== "number") return;
+  if (capturedDownloadIds.has(item.id)) return;
   const targetUrl = item.finalUrl || item.url;
   if (!isHttpUrl(targetUrl)) return;
 
-  const { enabled } = await getLocalPrefs();
-  if (!enabled) return;
+  // Pause synchronously BEFORE any await so tiny/fast files don't finish before Velocity catches them
+  let paused = false;
+  try {
+    chrome.downloads.pause(item.id, () => {
+      void chrome.runtime.lastError;
+    });
+    paused = true;
+  } catch {
+    // Ignore
+  }
 
-  const ready = await isBridgeReady();
-  if (!ready) return;
+  const { enabled } = await getLocalPrefs();
+  if (!enabled) {
+    if (paused) chrome.downloads.resume(item.id, () => { void chrome.runtime.lastError; });
+    return;
+  }
 
   const ok = await sendCapture({
     url: targetUrl,
     filename: item.filename || null,
     referrer: item.referrer || null,
+    skipDedup: !isFallback && false,
   });
 
   if (ok) {
+    capturedDownloadIds.add(item.id);
     chrome.downloads.cancel(item.id, () => {
-      chrome.downloads.erase({ id: item.id });
+      void chrome.runtime.lastError;
+      chrome.downloads.erase({ id: item.id }, () => { void chrome.runtime.lastError; });
     });
+  } else if (paused) {
+    chrome.downloads.resume(item.id, () => { void chrome.runtime.lastError; });
   }
+}
+
+chrome.downloads.onCreated.addListener((item) => {
+  handleBrowserDownload(item, false);
+});
+
+chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
+  if (item && !capturedDownloadIds.has(item.id) && isHttpUrl(item.finalUrl || item.url)) {
+    handleBrowserDownload(item, true);
+  }
+  if (typeof suggest === "function") suggest();
 });
 
 // ---------- Per-tab Media Sniffer for Floating Video Download Panel ----------
@@ -479,6 +539,23 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }
     sendResponse({ ok: true });
     return false;
+  }
+
+  if (msg.type === "VELOCITY_CAPTURE_LINK") {
+    (async () => {
+      const { enabled } = await getLocalPrefs();
+      if (!enabled) {
+        sendResponse({ ok: false, disabled: true });
+        return;
+      }
+      const ok = await sendCapture({
+        url: msg.url,
+        filename: msg.filename || null,
+        referrer: msg.referrer || (sender.tab && sender.tab.url) || null,
+      });
+      sendResponse({ ok });
+    })();
+    return true;
   }
 
   if (msg.type === "VELOCITY_DOWNLOAD_MEDIA") {
