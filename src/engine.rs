@@ -13,7 +13,7 @@ use reqwest::{Client, Proxy, StatusCode};
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -771,6 +771,153 @@ impl SharedThrottle {
     }
 }
 
+fn drive_or_dir_label(path: &std::path::Path) -> String {
+    let s = path.to_string_lossy();
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        format!("{}:\\", bytes[0].to_ascii_uppercase() as char)
+    } else {
+        path.parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| "disk".to_string())
+    }
+}
+
+#[cfg(windows)]
+fn set_file_sparse(file: &File, sparse: bool) -> bool {
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    struct FileSetSparseBuffer {
+        set_sparse: u8,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn DeviceIoControl(
+            h_device: isize,
+            dw_io_control_code: u32,
+            lp_in_buffer: *const core::ffi::c_void,
+            n_in_buffer_size: u32,
+            lp_out_buffer: *mut core::ffi::c_void,
+            n_out_buffer_size: u32,
+            lp_bytes_returned: *mut u32,
+            lp_overlapped: *mut core::ffi::c_void,
+        ) -> i32;
+    }
+
+    const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+    let buf = FileSetSparseBuffer {
+        set_sparse: if sparse { 1 } else { 0 },
+    };
+    let mut returned = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle() as isize,
+            FSCTL_SET_SPARSE,
+            &buf as *const FileSetSparseBuffer as *const core::ffi::c_void,
+            std::mem::size_of::<FileSetSparseBuffer>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    ok != 0
+}
+
+#[cfg(not(windows))]
+fn set_file_sparse(_file: &File, _sparse: bool) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn check_free_disk_space(part_path: &std::path::Path, required_bytes: u64) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            lp_directory_name: *const u16,
+            lp_free_bytes_available_to_caller: *mut u64,
+            lp_total_number_of_bytes: *mut u64,
+            lp_total_number_of_free_bytes: *mut u64,
+        ) -> i32;
+    }
+
+    if required_bytes == 0 {
+        return Ok(());
+    }
+    let dir = match part_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(p) => p,
+        None => return Ok(()),
+    };
+    let wide: Vec<u16> = dir
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut free_avail = 0u64;
+    let mut total_bytes = 0u64;
+    let mut total_free = 0u64;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free_avail,
+            &mut total_bytes,
+            &mut total_free,
+        )
+    };
+    if ok != 0 && free_avail < required_bytes {
+        let loc = drive_or_dir_label(part_path);
+        return Err(format!(
+            "Not enough space on {loc} (need {})",
+            crate::model::format_size(required_bytes)
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn check_free_disk_space(_part_path: &std::path::Path, _required_bytes: u64) -> Result<(), String> {
+    Ok(())
+}
+
+pub fn parse_retry_after_secs(val: Option<&str>) -> Option<u64> {
+    let trimmed = val?.trim();
+    let secs = trimmed.parse::<u64>().ok()?;
+    Some(secs.clamp(2, 60))
+}
+
+fn try_retire_worker(live_workers: &AtomicUsize) -> bool {
+    live_workers
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            if cur > 1 { Some(cur - 1) } else { None }
+        })
+        .is_ok()
+}
+
+struct ReceivingGuard<'a>(&'a AtomicUsize);
+
+impl<'a> ReceivingGuard<'a> {
+    fn new(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter)
+    }
+}
+
+impl<'a> Drop for ReceivingGuard<'a> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+enum SegmentOutcome {
+    Done,
+    RateLimited,
+}
+
 #[cfg(windows)]
 fn write_at_offset(file: &File, offset: u64, mut data: &[u8]) -> std::io::Result<()> {
     use std::os::windows::fs::FileExt;
@@ -989,6 +1136,11 @@ async fn run_download_job(
                 };
 
                 let status = resp.status();
+                let retry_after = parse_retry_after_secs(
+                    resp.headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok()),
+                );
                 if status != StatusCode::PARTIAL_CONTENT && !status.is_success() {
                     if !is_retryable_status(status) {
                         return Err(format!("HTTP {}", status.as_u16()));
@@ -997,7 +1149,8 @@ async fn run_download_job(
                     if attempt > max_retries {
                         return Err(format!("HTTP {}", status.as_u16()));
                     }
-                    let delay = compute_retry_delay_secs(attempt, retry_base);
+                    let delay = retry_after
+                        .unwrap_or_else(|| compute_retry_delay_secs(attempt, retry_base));
                     {
                         let mut snap = snapshot.lock().unwrap();
                         snap.transfer_rate_bps = 0.0;
@@ -1082,7 +1235,7 @@ async fn run_download_job(
                             if len > 0 {
                                 attempt = 0;
                             }
-                            write_at_offset(&file, downloaded, &chunk)
+                            tokio::task::block_in_place(|| write_at_offset(&file, downloaded, &chunk))
                                 .map_err(|e| format!("Disk write error: {e}"))?;
                             downloaded += len;
                             session_bytes.fetch_add(len, Ordering::Relaxed);
@@ -1213,20 +1366,27 @@ async fn run_download_job(
         create_initial_segments(total, max_conn)
     };
 
+    let already_downloaded: u64 = initial_segments.iter().map(|s| s.downloaded).sum();
+    let needed_bytes = total.saturating_sub(already_downloaded);
+    check_free_disk_space(&part_path, needed_bytes)?;
+
     let file = OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
         .open(&part_path)
         .map_err(|e| format!("Cannot open part file: {e}"))?;
+    set_file_sparse(&file, true);
     file.set_len(total)
         .map_err(|e| format_preallocate_error(&part_path, total, &e))?;
     let file = Arc::new(file);
 
     let segs_shared = Arc::new(Mutex::new(initial_segments.clone()));
     let error_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let active_workers = Arc::new(AtomicU64::new(0));
     let worker_count = max_conn.min(initial_segments.len()).max(1);
+    let live_workers = Arc::new(AtomicUsize::new(worker_count));
+    let active_receiving = Arc::new(AtomicUsize::new(0));
+    let max_allowed_workers = Arc::new(AtomicUsize::new(worker_count));
 
     {
         let mut snap = snapshot.lock().unwrap();
@@ -1245,7 +1405,7 @@ async fn run_download_job(
     }
 
     let mut handles = Vec::new();
-    for _ in 0..worker_count {
+    for worker_id in 0..worker_count {
         let client_c = client.clone();
         let url_c = target_url.clone();
         let headers_c = headers.clone();
@@ -1257,10 +1417,32 @@ async fn run_download_job(
         let throttle_c = throttle.clone();
         let global_throttle_c = global_throttle.clone();
         let sess_c = session_bytes.clone();
-        let workers_c = active_workers.clone();
+        let live_c = live_workers.clone();
+        let recv_c = active_receiving.clone();
+        let cap_c = max_allowed_workers.clone();
 
         let h = tokio::spawn(async move {
-            workers_c.fetch_add(1, Ordering::Relaxed);
+            let mut already_retired = false;
+
+            // Stagger ramp-up like IDM so concurrency-limited hosts (e.g. Gofile) aren't hit by 16 simultaneous opens
+            if worker_id > 0 {
+                let delay_ms = (worker_id as u64 * 200).min(3000);
+                let deadline = Instant::now() + Duration::from_millis(delay_ms);
+                while Instant::now() < deadline {
+                    if *ctrl_c.borrow() != ControlSignal::Run || err_c.lock().unwrap().is_some() {
+                        if !already_retired {
+                            live_c.fetch_sub(1, Ordering::Relaxed);
+                        }
+                        return;
+                    }
+                    if worker_id >= cap_c.load(Ordering::Relaxed) && try_retire_worker(&live_c) {
+                        return;
+                    }
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    tokio::time::sleep(rem.min(Duration::from_millis(50))).await;
+                }
+            }
+
             loop {
                 if *ctrl_c.borrow() != ControlSignal::Run {
                     break;
@@ -1269,6 +1451,12 @@ async fn run_download_job(
                     break;
                 }
                 if quota_enabled && initial_quota_used + sess_c.load(Ordering::Relaxed) >= quota_limit_bytes {
+                    break;
+                }
+                if live_c.load(Ordering::Relaxed) > cap_c.load(Ordering::Relaxed)
+                    && try_retire_worker(&live_c)
+                {
+                    already_retired = true;
                     break;
                 }
 
@@ -1302,6 +1490,7 @@ async fn run_download_job(
                 };
 
                 let res = download_segment(
+                    worker_id,
                     idx,
                     &client_c,
                     &url_c,
@@ -1312,6 +1501,9 @@ async fn run_download_job(
                     &throttle_c,
                     &global_throttle_c,
                     &sess_c,
+                    &live_c,
+                    &recv_c,
+                    &cap_c,
                     quota_enabled,
                     quota_limit_bytes,
                     initial_quota_used,
@@ -1320,19 +1512,38 @@ async fn run_download_job(
                 )
                 .await;
 
-                if let Err(e) = res {
-                    let mut segs = segs_c.lock().unwrap();
-                    if let Some(s) = segs.get_mut(idx) {
-                        s.info = format!("Error: {e}");
+                match res {
+                    Ok(SegmentOutcome::Done) => {}
+                    Ok(SegmentOutcome::RateLimited) => {
+                        let mut segs = segs_c.lock().unwrap();
+                        let mut asg = assigned_c.lock().unwrap();
+                        if idx < asg.len() {
+                            asg[idx] = false;
+                        }
+                        if let Some(s) = segs.get_mut(idx) {
+                            if !s.is_complete() {
+                                s.info = "Queued (server limit)".to_string();
+                            }
+                        }
+                        already_retired = true;
+                        break;
                     }
-                    let mut err_guard = err_c.lock().unwrap();
-                    if err_guard.is_none() {
-                        *err_guard = Some(e);
+                    Err(e) => {
+                        let mut segs = segs_c.lock().unwrap();
+                        if let Some(s) = segs.get_mut(idx) {
+                            s.info = format!("Error: {e}");
+                        }
+                        let mut err_guard = err_c.lock().unwrap();
+                        if err_guard.is_none() {
+                            *err_guard = Some(e);
+                        }
+                        break;
                     }
-                    break;
                 }
             }
-            workers_c.fetch_sub(1, Ordering::Relaxed);
+            if !already_retired {
+                live_c.fetch_sub(1, Ordering::Relaxed);
+            }
         });
         handles.push(h);
     }
@@ -1445,6 +1656,7 @@ async fn run_download_job(
     }
 
     if final_segs.iter().all(|s| s.is_complete()) {
+        set_file_sparse(&file, false);
         let _ = file.sync_data();
         drop(file);
         let final_path =
@@ -1470,6 +1682,7 @@ async fn run_download_job(
 
 #[allow(clippy::too_many_arguments)]
 async fn download_segment(
+    worker_id: usize,
     idx: usize,
     client: &Client,
     url_str: &str,
@@ -1480,17 +1693,20 @@ async fn download_segment(
     throttle: &SharedThrottle,
     global_throttle: &SharedThrottle,
     session_bytes: &Arc<AtomicU64>,
+    live_workers: &Arc<AtomicUsize>,
+    active_receiving: &Arc<AtomicUsize>,
+    max_allowed_workers: &Arc<AtomicUsize>,
     quota_enabled: bool,
     quota_limit_bytes: u64,
     initial_quota_used: u64,
     max_retries: u32,
     retry_base: u32,
-) -> Result<(), String> {
+) -> Result<SegmentOutcome, String> {
     let mut attempt = 0u32;
 
     loop {
         if *control_rx.borrow() != ControlSignal::Run {
-            return Ok(());
+            return Ok(SegmentOutcome::Done);
         }
         if quota_enabled
             && initial_quota_used + session_bytes.load(Ordering::Relaxed) >= quota_limit_bytes
@@ -1499,7 +1715,7 @@ async fn download_segment(
             if let Some(s) = segs.get_mut(idx) {
                 s.info = "Download limit reached".to_string();
             }
-            return Ok(());
+            return Ok(SegmentOutcome::Done);
         }
 
         let (req_start, req_end) = {
@@ -1508,7 +1724,7 @@ async fn download_segment(
             let pos = seg.start + seg.downloaded;
             if pos > seg.end {
                 seg.info = "Completed".to_string();
-                return Ok(());
+                return Ok(SegmentOutcome::Done);
             }
             seg.info = if attempt == 0 {
                 "Connecting...".to_string()
@@ -1539,13 +1755,28 @@ async fn download_segment(
                     }
                 }
                 if !sleep_with_cancel(delay, control_rx).await {
-                    return Ok(());
+                    return Ok(SegmentOutcome::Done);
                 }
                 continue;
             }
         };
 
         let status = resp.status();
+        let retry_after = parse_retry_after_secs(
+            resp.headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok()),
+        );
+        if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::SERVICE_UNAVAILABLE {
+            let receiving = active_receiving.load(Ordering::Relaxed);
+            if receiving > 0 || worker_id > 0 {
+                max_allowed_workers.fetch_min(receiving.max(1), Ordering::Relaxed);
+                if try_retire_worker(live_workers) {
+                    return Ok(SegmentOutcome::RateLimited);
+                }
+            }
+        }
+
         let content_range = resp
             .headers()
             .get(CONTENT_RANGE)
@@ -1558,19 +1789,20 @@ async fn download_segment(
             if attempt > max_retries {
                 return Err(msg);
             }
-            let delay = compute_retry_delay_secs(attempt, retry_base);
+            let delay = retry_after.unwrap_or_else(|| compute_retry_delay_secs(attempt, retry_base));
             {
                 let mut segs = segs_shared.lock().unwrap();
                 if let Some(s) = segs.get_mut(idx) {
-                    s.info = format!("Network lost — retrying in {delay}s ({attempt}/{max_retries})...");
+                    s.info = format!("Server busy ({}) — retrying in {delay}s ({attempt}/{max_retries})...", status.as_u16());
                 }
             }
             if !sleep_with_cancel(delay, control_rx).await {
-                return Ok(());
+                return Ok(SegmentOutcome::Done);
             }
             continue;
         }
 
+        let _receiving_guard = ReceivingGuard::new(active_receiving);
         {
             let mut segs = segs_shared.lock().unwrap();
             if let Some(s) = segs.get_mut(idx) {
@@ -1584,7 +1816,7 @@ async fn download_segment(
 
         while let Some(chunk_res) = stream.next().await {
             if *control_rx.borrow() != ControlSignal::Run {
-                return Ok(());
+                return Ok(SegmentOutcome::Done);
             }
             if quota_enabled
                 && initial_quota_used + session_bytes.load(Ordering::Relaxed) >= quota_limit_bytes
@@ -1593,7 +1825,7 @@ async fn download_segment(
                 if let Some(s) = segs.get_mut(idx) {
                     s.info = "Download limit reached".to_string();
                 }
-                return Ok(());
+                return Ok(SegmentOutcome::Done);
             }
 
             match chunk_res {
@@ -1606,7 +1838,7 @@ async fn download_segment(
                     if cursor > seg_end {
                         let mut segs = segs_shared.lock().unwrap();
                         segs[idx].info = "Completed".to_string();
-                        return Ok(());
+                        return Ok(SegmentOutcome::Done);
                     }
                     let max_take = (seg_end - cursor + 1) as usize;
                     let slice = if chunk.len() > max_take {
@@ -1618,7 +1850,7 @@ async fn download_segment(
                     if take_len > 0 {
                         attempt = 0;
                     }
-                    write_at_offset(file, cursor, slice)
+                    tokio::task::block_in_place(|| write_at_offset(file, cursor, slice))
                         .map_err(|e| format!("Disk write error: {e}"))?;
                     cursor += take_len;
                     session_bytes.fetch_add(take_len, Ordering::Relaxed);
@@ -1638,7 +1870,7 @@ async fn download_segment(
                     throttle.consume(take_len).await;
                     global_throttle.consume(take_len).await;
                     if done {
-                        return Ok(());
+                        return Ok(SegmentOutcome::Done);
                     }
                 }
                 Err(e) => {
@@ -1647,6 +1879,7 @@ async fn download_segment(
                 }
             }
         }
+        drop(_receiving_guard);
 
         // Check if complete after stream ends
         let remaining = {
@@ -1660,7 +1893,7 @@ async fn download_segment(
             }
         };
         if remaining == 0 {
-            return Ok(());
+            return Ok(SegmentOutcome::Done);
         }
 
         attempt += 1;
@@ -1675,7 +1908,7 @@ async fn download_segment(
             }
         }
         if !sleep_with_cancel(delay, control_rx).await {
-            return Ok(());
+            return Ok(SegmentOutcome::Done);
         }
     }
 }
@@ -1699,19 +1932,7 @@ fn finalize_part_file(
 
 pub fn format_preallocate_error(part_path: &std::path::Path, total: u64, err: &std::io::Error) -> String {
     if err.raw_os_error() == Some(112) {
-        let loc = {
-            let s = part_path.to_string_lossy();
-            let bytes = s.as_bytes();
-            if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-                format!("{}:\\", bytes[0].to_ascii_uppercase() as char)
-            } else {
-                part_path
-                    .parent()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .filter(|p| !p.is_empty())
-                    .unwrap_or_else(|| "disk".to_string())
-            }
-        };
+        let loc = drive_or_dir_label(part_path);
         return format!("Not enough space on {loc} (need {})", crate::model::format_size(total));
     }
     format!("Cannot preallocate file: {err}")
@@ -1955,6 +2176,23 @@ mod tests {
         let other = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
         assert!(format_preallocate_error(std::path::Path::new(r"D:\a.part"), 100, &other)
             .starts_with("Cannot preallocate file:"));
+    }
+
+    #[test]
+    fn test_retry_after_and_try_retire_worker() {
+        assert_eq!(parse_retry_after_secs(Some("5")), Some(5));
+        assert_eq!(parse_retry_after_secs(Some("0")), Some(2));
+        assert_eq!(parse_retry_after_secs(Some("120")), Some(60));
+        assert_eq!(parse_retry_after_secs(Some("not-a-num")), None);
+        assert_eq!(parse_retry_after_secs(None), None);
+
+        let live = AtomicUsize::new(3);
+        assert!(try_retire_worker(&live));
+        assert_eq!(live.load(Ordering::Relaxed), 2);
+        assert!(try_retire_worker(&live));
+        assert_eq!(live.load(Ordering::Relaxed), 1);
+        assert!(!try_retire_worker(&live));
+        assert_eq!(live.load(Ordering::Relaxed), 1);
     }
 }
 
