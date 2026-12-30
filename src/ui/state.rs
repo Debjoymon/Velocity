@@ -273,6 +273,9 @@ pub struct NativeApp {
     pub last_sched_check: Instant,
     pub dirty: bool,
     pub last_list_rows: Vec<(Uuid, [String; 8], i32, i32)>,
+    pub force_exit: bool,
+    pub tray_notified_close: bool,
+    pub last_tray_tip: String,
 }
 
 thread_local! {
@@ -285,6 +288,7 @@ thread_local! {
 impl NativeApp {
     pub fn new(runtime: tokio::runtime::Handle) -> Self {
         let settings = load_settings();
+        set_launch_on_startup(settings.general.launch_on_startup);
         let downloads = load_downloads();
         let _ = crate::storage::sync_embedded_extension();
         let settings_shared = Arc::new(Mutex::new(settings.clone()));
@@ -371,6 +375,9 @@ impl NativeApp {
             last_sched_check: Instant::now(),
             dirty: false,
             last_list_rows: Vec::new(),
+            force_exit: false,
+            tray_notified_close: false,
+            last_tray_tip: String::new(),
         }
     }
 

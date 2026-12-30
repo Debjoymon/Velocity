@@ -239,6 +239,7 @@ pub struct GeneralSettings {
     pub panel_enabled: bool,
     pub panel_min_kb: u32,
     pub hide_ext_setup_on_startup: bool,
+    pub close_to_tray: bool,
     pub main_win_w: i32,
     pub main_win_h: i32,
 }
@@ -266,6 +267,7 @@ impl Default for GeneralSettings {
             panel_enabled: true,
             panel_min_kb: 100,
             hide_ext_setup_on_startup: false,
+            close_to_tray: true,
             main_win_w: 1220,
             main_win_h: 640,
         }

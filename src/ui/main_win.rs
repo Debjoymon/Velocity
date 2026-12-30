@@ -17,10 +17,11 @@ use crate::ui::raster::win32::{
 use crate::ui::raster::{file_icon_kind_for, ALL_TOOLBAR_ICONS, ToolbarIcon};
 use crate::ui::state::{SidebarFilter, SortColumn, APP};
 use crate::ui::win32_util::{
-    center_rect, create_child, draw_rect_border, fill_solid, get_hinstance, lv_add_col,
-    lv_insert_row, lv_set_subitem, rgb, sanitize_filename_basename, to_wide, tv_insert,
+    bring_window_to_front, center_rect, create_child, draw_rect_border, fill_solid, get_hinstance,
+    lv_add_col, lv_insert_row, lv_set_subitem, rgb, sanitize_filename_basename, to_wide, tv_insert,
 };
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicU32, Ordering};
 use uuid::Uuid;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -39,18 +40,38 @@ use windows_sys::Win32::UI::Controls::{
     WC_TREEVIEWW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateMenu, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyMenu, DrawIconEx, GetClientRect, GetCursorPos, LoadCursorW, MessageBoxW, MoveWindow,
-    PostQuitMessage, RegisterClassExW, SendMessageW, SetMenu, SetTimer, ShowWindow,
-    TrackPopupMenu, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, DI_NORMAL,
-    ICON_BIG, ICON_SMALL, IDC_ARROW, MB_ICONINFORMATION, MB_OK,
-    MF_POPUP, MF_SEPARATOR, MF_STRING, MINMAXINFO, SW_HIDE, SW_SHOW, TPM_LEFTALIGN,
-    TPM_RIGHTBUTTON, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NOTIFY, WM_PAINT, WM_SETICON, WM_SIZE,
-    WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-    WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+use windows_sys::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW,
 };
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreateMenu, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+    DrawIconEx, GetClientRect, GetCursorPos, LoadCursorW, MessageBoxW, MoveWindow, PostMessageW,
+    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SendMessageW, SetForegroundWindow,
+    SetMenu, SetTimer, ShowWindow, TrackPopupMenu, CS_HREDRAW, CS_VREDRAW, DI_NORMAL, HICON,
+    ICON_BIG, ICON_SMALL, IDC_ARROW, MB_ICONINFORMATION, MB_OK, MF_POPUP, MF_SEPARATOR, MF_STRING,
+    MINMAXINFO, SW_HIDE, SW_SHOW, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_CLOSE, WM_COMMAND,
+    WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NOTIFY, WM_NULL, WM_PAINT, WM_QUERYENDSESSION,
+    WM_RBUTTONUP, WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
+    WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+};
+
+#[link(name = "user32")]
+extern "system" {
+    fn IsIconic(hwnd: HWND) -> i32;
+    fn IsWindowVisible(hwnd: HWND) -> i32;
+    fn SetMenuDefaultItem(
+        hmenu: windows_sys::Win32::UI::WindowsAndMessaging::HMENU,
+        u_item: u32,
+        f_by_pos: u32,
+    ) -> i32;
+}
+
+pub const WM_TRAYICON: u32 = 0x8064; // WM_APP + 100
+pub const WM_SHOW_EXISTING: u32 = 0x8065; // WM_APP + 101
+const TRAY_ICON_ID: u32 = 1;
+static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_SETREDRAW: u32 = 0x000B;
@@ -95,6 +116,8 @@ const ID_VIEW_SORT_STATUS: usize = 1034;
 const ID_HELP_ABOUT: usize = 1040;
 const ID_HELP_TELL_FRIEND: usize = 1041;
 const ID_REG_INFO: usize = 1050;
+const ID_TRAY_OPEN: usize = 1060;
+const ID_TRAY_EXIT: usize = 1061;
 
 const IDC_TOOLBAR: usize = 2001;
 const IDC_CAT_CLOSE: usize = 2002;
@@ -176,7 +199,62 @@ fn param_to_filter(param: isize) -> SidebarFilter {
     }
 }
 
-pub fn create_main_window() -> HWND {
+fn write_wide_buf(dst: &mut [u16], text: &str) {
+    for slot in dst.iter_mut() {
+        *slot = 0;
+    }
+    if dst.is_empty() {
+        return;
+    }
+    let max_len = dst.len() - 1;
+    for (i, ch) in text.encode_utf16().take(max_len).enumerate() {
+        dst[i] = ch;
+    }
+}
+
+unsafe fn add_tray_icon(hwnd: HWND, hicon: HICON, tip: &str) {
+    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = TRAY_ICON_ID;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAYICON;
+    nid.hIcon = hicon;
+    write_wide_buf(&mut nid.szTip, tip);
+    Shell_NotifyIconW(NIM_ADD, &nid);
+}
+
+unsafe fn update_tray_tip(hwnd: HWND, tip: &str) {
+    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = TRAY_ICON_ID;
+    nid.uFlags = NIF_TIP;
+    write_wide_buf(&mut nid.szTip, tip);
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+unsafe fn show_tray_balloon(hwnd: HWND, title: &str, body: &str) {
+    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = TRAY_ICON_ID;
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_INFO;
+    write_wide_buf(&mut nid.szInfoTitle, title);
+    write_wide_buf(&mut nid.szInfo, body);
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+unsafe fn remove_tray_icon(hwnd: HWND) {
+    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = TRAY_ICON_ID;
+    Shell_NotifyIconW(NIM_DELETE, &nid);
+}
+
+pub fn create_main_window(start_minimized: bool) -> HWND {
     let hinst = get_hinstance();
     let cls_main = to_wide("VelocityMainWnd");
     let cls_tb = to_wide("VelocityToolbar");
@@ -385,24 +463,33 @@ pub fn create_main_window() -> HWND {
         layout_main_children(hwnd);
         refresh_main_list();
         SetTimer(hwnd, TIMER_TICK, 80, None);
-        ShowWindow(hwnd, SW_SHOW);
 
-        let show_ext_prompt = APP.with(|c| {
-            c.borrow()
-                .as_ref()
-                .map(|a| !a.settings.general.hide_ext_setup_on_startup)
-                .unwrap_or(false)
+        let tc_msg = RegisterWindowMessageW(to_wide("TaskbarCreated").as_ptr());
+        TASKBAR_CREATED_MSG.store(tc_msg, Ordering::Relaxed);
+        add_tray_icon(hwnd, app_small, "Velocity 1.0");
+        APP.with(|c| {
+            if let Some(a) = c.borrow_mut().as_mut() {
+                a.last_tray_tip = "Velocity 1.0".to_string();
+            }
         });
-        if show_ext_prompt
-            && !is_extension_installed_in_browser("chrome")
-            && !is_extension_installed_in_browser("edge")
-        {
-            windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
-                hwnd,
-                WM_COMMAND,
-                ID_FILE_INSTALL_EXT,
-                0,
-            );
+
+        if start_minimized {
+            ShowWindow(hwnd, SW_HIDE);
+        } else {
+            ShowWindow(hwnd, SW_SHOW);
+
+            let show_ext_prompt = APP.with(|c| {
+                c.borrow()
+                    .as_ref()
+                    .map(|a| !a.settings.general.hide_ext_setup_on_startup)
+                    .unwrap_or(false)
+            });
+            if show_ext_prompt
+                && !is_extension_installed_in_browser("chrome")
+                && !is_extension_installed_in_browser("edge")
+            {
+                PostMessageW(hwnd, WM_COMMAND, ID_FILE_INSTALL_EXT, 0);
+            }
         }
 
         hwnd
@@ -897,7 +984,15 @@ fn dispatch_command(hwnd: HWND, cmd_id: usize) {
                     let _ = std::fs::write(path, txt);
                 }
             }
-            ID_FILE_EXIT => {
+            ID_TRAY_OPEN => {
+                bring_window_to_front(hwnd);
+            }
+            ID_FILE_EXIT | ID_TRAY_EXIT => {
+                APP.with(|cell| {
+                    if let Some(app) = cell.borrow_mut().as_mut() {
+                        app.force_exit = true;
+                    }
+                });
                 SendMessageW(hwnd, WM_CLOSE, 0, 0);
             }
             ID_ITEM_RESUME => {
@@ -1346,6 +1441,11 @@ unsafe extern "system" fn main_wnd_proc(
                     open_complete_window(hwnd, id);
                 }
                 if opts.exit_app {
+                    APP.with(|cell| {
+                        if let Some(app) = cell.borrow_mut().as_mut() {
+                            app.force_exit = true;
+                        }
+                    });
                     SendMessageW(hwnd, WM_CLOSE, 0, 0);
                 }
             }
@@ -1361,30 +1461,153 @@ unsafe extern "system" fn main_wnd_proc(
                 for id in open_ids {
                     refresh_progress_window(id);
                 }
+                let new_tip = APP.with(|cell| {
+                    let mut opt = cell.borrow_mut();
+                    let app = opt.as_mut()?;
+                    let active_cnt = app.downloads.iter().filter(|d| d.status.is_active()).count();
+                    let tip = if active_cnt == 0 {
+                        "Velocity 1.0".to_string()
+                    } else {
+                        format!("Velocity 1.0 - {active_cnt} active")
+                    };
+                    if tip != app.last_tray_tip {
+                        app.last_tray_tip = tip.clone();
+                        Some(tip)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(tip) = new_tip {
+                    update_tray_tip(hwnd, &tip);
+                }
+            }
+            0
+        }
+        WM_SHOW_EXISTING => {
+            bring_window_to_front(hwnd);
+            0
+        }
+        WM_TRAYICON => {
+            let evt = (lparam & 0xFFFF) as u32;
+            match evt {
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+                    bring_window_to_front(hwnd);
+                }
+                WM_RBUTTONUP | WM_CONTEXTMENU => {
+                    let mut pt = POINT { x: 0, y: 0 };
+                    GetCursorPos(&mut pt);
+                    let menu = CreatePopupMenu();
+                    AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN, to_wide("Open Velocity").as_ptr());
+                    SetMenuDefaultItem(menu, 0, 1);
+                    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                    AppendMenuW(menu, MF_STRING, ID_FILE_ADD_URL, to_wide("Add new download...").as_ptr());
+                    AppendMenuW(menu, MF_STRING, ID_DL_START_MAIN_Q, to_wide("Start Main Queue").as_ptr());
+                    AppendMenuW(menu, MF_STRING, ID_DL_STOP_ALL, to_wide("Stop All Downloads").as_ptr());
+                    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                    AppendMenuW(menu, MF_STRING, ID_DL_OPTIONS, to_wide("Options...").as_ptr());
+                    AppendMenuW(menu, MF_STRING, ID_DL_SCHEDULER, to_wide("Scheduler...").as_ptr());
+                    AppendMenuW(
+                        menu,
+                        MF_STRING,
+                        ID_FILE_INSTALL_EXT,
+                        to_wide("Install Browser Extension...").as_ptr(),
+                    );
+                    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                    AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, to_wide("Exit").as_ptr());
+                    SetForegroundWindow(hwnd);
+                    TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, null());
+                    DestroyMenu(menu);
+                    PostMessageW(hwnd, WM_NULL, 0, 0);
+                }
+                _ => {}
             }
             0
         }
         WM_CLOSE => {
-            let mut wr: RECT = std::mem::zeroed();
-            windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut wr);
-            let cur_w = wr.right - wr.left;
-            let cur_h = wr.bottom - wr.top;
-            APP.with(|cell| {
+            let visible = IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0;
+            let (cur_w, cur_h) = if visible {
+                let mut wr: RECT = std::mem::zeroed();
+                windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut wr);
+                (wr.right - wr.left, wr.bottom - wr.top)
+            } else {
+                (0, 0)
+            };
+            let (should_exit, show_balloon) = APP.with(|cell| {
                 if let Some(app) = cell.borrow_mut().as_mut() {
-                    if cur_w >= 860 && cur_h >= 440 {
+                    if visible && cur_w >= 860 && cur_h >= 440 {
                         app.settings.general.main_win_w = cur_w;
                         app.settings.general.main_win_h = cur_h;
                     }
                     app.save_all();
+                    let exit = app.force_exit || !app.settings.general.close_to_tray;
+                    let mut balloon = false;
+                    if !exit && !app.tray_notified_close {
+                        app.tray_notified_close = true;
+                        balloon = true;
+                    }
+                    (exit, balloon)
+                } else {
+                    (true, false)
                 }
             });
-            windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+            if should_exit {
+                remove_tray_icon(hwnd);
+                windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+            } else {
+                ShowWindow(hwnd, SW_HIDE);
+                if show_balloon {
+                    show_tray_balloon(
+                        hwnd,
+                        "Velocity",
+                        "Velocity is still running in the system tray to catch browser downloads. Right-click the tray icon and click Exit to quit.",
+                    );
+                }
+            }
+            0
+        }
+        WM_QUERYENDSESSION => {
+            APP.with(|cell| {
+                if let Some(app) = cell.borrow().as_ref() {
+                    app.save_all();
+                }
+            });
+            1
+        }
+        WM_ENDSESSION => {
+            if wparam != 0 {
+                APP.with(|cell| {
+                    if let Some(app) = cell.borrow().as_ref() {
+                        app.save_all();
+                    }
+                });
+                remove_tray_icon(hwnd);
+            }
             0
         }
         WM_DESTROY => {
+            remove_tray_icon(hwnd);
             PostQuitMessage(0);
             0
         }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        _ => {
+            let tc = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
+            if tc != 0 && msg == tc {
+                let icon_tip = APP.with(|cell| {
+                    cell.borrow().as_ref().map(|a| {
+                        let tip = if a.last_tray_tip.is_empty() {
+                            "Velocity 1.0".to_string()
+                        } else {
+                            a.last_tray_tip.clone()
+                        };
+                        (a.icons.app_icon_small, tip)
+                    })
+                });
+                if let Some((hicon, tip)) = icon_tip {
+                    add_tray_icon(hwnd, hicon, &tip);
+                }
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
     }
 }

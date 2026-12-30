@@ -182,6 +182,10 @@ pub fn save_downloads(items: &[DownloadItem]) {
     }
 }
 
+pub fn format_startup_command(exe: &Path) -> String {
+    format!("\"{}\" --onboot", exe.to_string_lossy())
+}
+
 #[cfg(windows)]
 pub fn set_launch_on_startup(enabled: bool) {
     use winreg::enums::*;
@@ -191,7 +195,7 @@ pub fn set_launch_on_startup(enabled: bool) {
     if let Ok((key, _)) = hkcu.create_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Run") {
         if enabled {
             if let Ok(exe) = std::env::current_exe() {
-                let val = format!("\"{}\"", exe.to_string_lossy());
+                let val = format_startup_command(&exe);
                 let _ = key.set_value("Velocity", &val);
             }
         } else {
@@ -518,5 +522,14 @@ mod tests {
         assert!(dir.join("icons").join("icon16.png").metadata().unwrap().len() > 0);
         assert!(dir.join("icons").join("icon48.png").metadata().unwrap().len() > 0);
         assert!(dir.join("icons").join("icon128.png").metadata().unwrap().len() > 0);
+    }
+
+    #[test]
+    fn test_format_startup_command() {
+        let p = Path::new(r"C:\Program Files\Velocity\Velocity.exe");
+        assert_eq!(
+            format_startup_command(p),
+            "\"C:\\Program Files\\Velocity\\Velocity.exe\" --onboot"
+        );
     }
 }
