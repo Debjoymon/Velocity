@@ -627,6 +627,96 @@ pub fn is_retryable_status(status: StatusCode) -> bool {
     code == 408 || code == 429 || (500..=599).contains(&code)
 }
 
+pub fn validate_segment_response(
+    status: StatusCode,
+    req_start: u64,
+    content_range: Option<&str>,
+) -> Result<(), (bool, String)> {
+    if status == StatusCode::PARTIAL_CONTENT {
+        if let Some(cr) = content_range {
+            let trimmed = cr.trim();
+            if let Some(rest) = trimmed.strip_prefix("bytes ").or_else(|| trimmed.strip_prefix("BYTES ")) {
+                if let Some((start_str, _)) = rest.split_once('-') {
+                    if let Ok(actual_start) = start_str.trim().parse::<u64>() {
+                        if actual_start != req_start {
+                            return Err((
+                                false,
+                                format!("Server returned unexpected byte range: {trimmed}"),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+    if status.is_success() {
+        if req_start == 0 {
+            return Ok(());
+        }
+        return Err((
+            false,
+            format!("Server ignored Range header (HTTP {})", status.as_u16()),
+        ));
+    }
+    Err((is_retryable_status(status), format!("HTTP {}", status.as_u16())))
+}
+
+pub fn build_ytdlp_proxy_url(settings: &AppSettings) -> Option<String> {
+    use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+
+    let p = &settings.proxy;
+    match p.mode {
+        ProxyMode::Manual => {
+            let (scheme, host, port) = if p.use_socks && !p.socks_host.trim().is_empty() {
+                let sch = if p.socks_v5 { "socks5" } else { "socks4" };
+                let pt = if p.socks_port.trim().is_empty() {
+                    "1080"
+                } else {
+                    p.socks_port.trim()
+                };
+                (sch, p.socks_host.trim(), pt)
+            } else if !p.host.trim().is_empty() {
+                let pt = if p.port.trim().is_empty() {
+                    "8080"
+                } else {
+                    p.port.trim()
+                };
+                ("http", p.host.trim(), pt)
+            } else {
+                return None;
+            };
+            let h_clean = host
+                .strip_prefix("http://")
+                .or_else(|| host.strip_prefix("https://"))
+                .or_else(|| host.strip_prefix("socks5://"))
+                .or_else(|| host.strip_prefix("socks4://"))
+                .unwrap_or(host);
+            let auth = if !p.username.trim().is_empty() {
+                let u = utf8_percent_encode(p.username.trim(), NON_ALPHANUMERIC).to_string();
+                let pw = utf8_percent_encode(&p.password, NON_ALPHANUMERIC).to_string();
+                format!("{u}:{pw}@")
+            } else {
+                String::new()
+            };
+            Some(format!("{scheme}://{auth}{h_clean}:{port}"))
+        }
+        ProxyMode::System => {
+            let (sys_en, host, port, _pac) = crate::storage::read_windows_system_proxy();
+            if sys_en && !host.trim().is_empty() {
+                if port.trim().is_empty() {
+                    Some(format!("http://{}", host.trim()))
+                } else {
+                    Some(format!("http://{}:{}", host.trim(), port.trim()))
+                }
+            } else {
+                None
+            }
+        }
+        ProxyMode::None | ProxyMode::AutoScript => None,
+    }
+}
+
 async fn sleep_with_cancel(secs: u64, control_rx: &watch::Receiver<ControlSignal>) -> bool {
     let end = Instant::now() + Duration::from_secs(secs);
     while Instant::now() < end {
@@ -797,16 +887,28 @@ async fn run_download_job(
 
     if !use_parallel {
         // Single-connection streaming download with auto-retry & Range resume on reconnect
+        let existing_part_len = if resume_capable && part_path.exists() {
+            std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0)
+        } else {
+            0
+        };
+        let mut downloaded: u64 = match total_size {
+            Some(sz) if existing_part_len > 0 && existing_part_len <= sz => existing_part_len,
+            None if existing_part_len > 0 => existing_part_len,
+            _ => 0,
+        };
+
         {
             let mut snap = snapshot.lock().unwrap();
             snap.status = DownloadStatus::Downloading;
+            snap.downloaded = downloaded;
             snap.total_size = total_size;
             snap.resume_capable = resume_capable;
             snap.segments = vec![SegmentProgress {
                 id: 1,
                 start: 0,
                 end: total_size.map(|s| s.saturating_sub(1)).unwrap_or(0),
-                downloaded: 0,
+                downloaded,
                 info: "Connecting...".to_string(),
             }];
         }
@@ -818,123 +920,26 @@ async fn run_download_job(
             .map_err(|e| format!("Cannot open file: {e}"))?;
         let file = Arc::new(file);
 
-        let mut downloaded: u64 = 0;
         let mut samples: VecDeque<(Instant, u64)> = VecDeque::new();
+        samples.push_back((Instant::now(), downloaded));
         let mut last_tick = Instant::now();
         let mut last_quota_flush: u64 = 0;
         let mut attempt: u32 = 0;
 
-        'retry: loop {
-            let sig = *control_rx.borrow();
-            if sig == ControlSignal::Pause {
-                let mut snap = snapshot.lock().unwrap();
-                snap.status = DownloadStatus::Paused;
-                snap.transfer_rate_bps = 0.0;
-                snap.eta_secs = None;
-                if let Some(seg) = snap.segments.first_mut() {
-                    seg.info = "Paused".to_string();
-                }
-                return Ok(());
-            }
-            if sig == ControlSignal::Cancel {
-                drop(file);
-                let _ = std::fs::remove_file(&part_path);
-                let mut snap = snapshot.lock().unwrap();
-                snap.status = DownloadStatus::Paused;
-                snap.transfer_rate_bps = 0.0;
-                return Ok(());
-            }
+        let already_complete = matches!(total_size, Some(sz) if sz > 0 && downloaded == sz);
 
-            if downloaded == 0 {
-                let _ = file.set_len(0);
-            }
-
-            let mut req_headers = headers.clone();
-            if downloaded > 0 && resume_capable {
-                let range_val = format!("bytes={downloaded}-");
-                if let Ok(v) = HeaderValue::from_str(&range_val) {
-                    req_headers.insert(RANGE, v);
-                }
-            }
-
-            let resp = match client.get(&target_url).headers(req_headers).send().await {
-                Ok(r) => r,
-                Err(e) => {
-                    attempt += 1;
-                    if attempt > max_retries {
-                        return Err(format!("Connection failed: {e}"));
-                    }
-                    let delay = compute_retry_delay_secs(attempt, retry_base);
-                    {
-                        let mut snap = snapshot.lock().unwrap();
-                        snap.transfer_rate_bps = 0.0;
-                        snap.eta_secs = None;
-                        if let Some(seg) = snap.segments.first_mut() {
-                            seg.info = format!("Network lost — retrying in {delay}s ({attempt}/{max_retries})...");
-                        }
-                    }
-                    if !sleep_with_cancel(delay, &control_rx).await {
-                        continue 'retry;
-                    }
-                    continue 'retry;
-                }
-            };
-
-            let status = resp.status();
-            if status != StatusCode::PARTIAL_CONTENT && !status.is_success() {
-                if !is_retryable_status(status) {
-                    return Err(format!("HTTP {}", status.as_u16()));
-                }
-                attempt += 1;
-                if attempt > max_retries {
-                    return Err(format!("HTTP {}", status.as_u16()));
-                }
-                let delay = compute_retry_delay_secs(attempt, retry_base);
-                {
-                    let mut snap = snapshot.lock().unwrap();
-                    snap.transfer_rate_bps = 0.0;
-                    snap.eta_secs = None;
-                    if let Some(seg) = snap.segments.first_mut() {
-                        seg.info = format!("Network lost — retrying in {delay}s ({attempt}/{max_retries})...");
-                    }
-                }
-                if !sleep_with_cancel(delay, &control_rx).await {
-                    continue 'retry;
-                }
-                continue 'retry;
-            }
-
-            if downloaded > 0 && status == StatusCode::OK {
-                downloaded = 0;
-                let _ = file.set_len(0);
-            }
-
-            if total_size.is_none() {
-                total_size = resp.content_length().map(|cl| downloaded + cl);
-                let mut snap = snapshot.lock().unwrap();
-                snap.total_size = total_size;
-                if let (Some(sz), Some(seg)) = (total_size, snap.segments.first_mut()) {
-                    seg.end = sz.saturating_sub(1);
-                }
-            }
-            {
-                let mut snap = snapshot.lock().unwrap();
-                if let Some(seg) = snap.segments.first_mut() {
-                    seg.info = "Receiving data...".to_string();
-                }
-            }
-
-            let mut stream = resp.bytes_stream();
-            let mut stream_err: Option<String> = None;
-
-            loop {
+        if !already_complete {
+            'retry: loop {
                 let sig = *control_rx.borrow();
                 if sig == ControlSignal::Pause {
+                    let _ = file.sync_data();
                     let mut snap = snapshot.lock().unwrap();
                     snap.status = DownloadStatus::Paused;
+                    snap.downloaded = downloaded;
                     snap.transfer_rate_bps = 0.0;
                     snap.eta_secs = None;
                     if let Some(seg) = snap.segments.first_mut() {
+                        seg.downloaded = downloaded;
                         seg.info = "Paused".to_string();
                     }
                     return Ok(());
@@ -948,98 +953,49 @@ async fn run_download_job(
                     return Ok(());
                 }
 
-                if quota_enabled
-                    && initial_quota_used + session_bytes.load(Ordering::Relaxed) >= quota_limit_bytes
-                {
-                    let mut snap = snapshot.lock().unwrap();
-                    snap.status = DownloadStatus::Paused;
-                    snap.transfer_rate_bps = 0.0;
-                    if let Some(seg) = snap.segments.first_mut() {
-                        seg.info = "Download limit reached".to_string();
-                    }
-                    return Ok(());
+                if downloaded == 0 {
+                    let _ = file.set_len(0);
                 }
 
-                match stream.next().await {
-                    Some(Ok(chunk)) => {
-                        let len = chunk.len() as u64;
-                        if len > 0 {
-                            attempt = 0;
+                let mut req_headers = headers.clone();
+                if downloaded > 0 && resume_capable {
+                    let range_val = format!("bytes={downloaded}-");
+                    if let Ok(v) = HeaderValue::from_str(&range_val) {
+                        req_headers.insert(RANGE, v);
+                    }
+                }
+
+                let resp = match client.get(&target_url).headers(req_headers).send().await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        attempt += 1;
+                        if attempt > max_retries {
+                            return Err(format!("Connection failed: {e}"));
                         }
-                        write_at_offset(&file, downloaded, &chunk)
-                            .map_err(|e| format!("Disk write error: {e}"))?;
-                        downloaded += len;
-                        session_bytes.fetch_add(len, Ordering::Relaxed);
-                        throttle.consume(len).await;
-                        global_throttle.consume(len).await;
-
-                        let now = Instant::now();
-                        if now.duration_since(last_tick) >= Duration::from_millis(100) {
-                            samples.push_back((now, downloaded));
-                            while let Some((t, _)) = samples.front() {
-                                if now.duration_since(*t) > Duration::from_secs(2) {
-                                    samples.pop_front();
-                                } else {
-                                    break;
-                                }
-                            }
-                            let rate = compute_rate(&samples);
-                            let eta = total_size.and_then(|sz| {
-                                if rate > 1.0 && sz > downloaded {
-                                    Some(((sz - downloaded) as f64 / rate) as u64)
-                                } else {
-                                    None
-                                }
-                            });
-                            let total_sess = session_bytes.load(Ordering::Relaxed);
-                            let q_delta = total_sess.saturating_sub(last_quota_flush);
-                            last_quota_flush = total_sess;
-
+                        let delay = compute_retry_delay_secs(attempt, retry_base);
+                        {
                             let mut snap = snapshot.lock().unwrap();
-                            snap.downloaded = downloaded;
-                            snap.transfer_rate_bps = rate;
-                            snap.eta_secs = eta;
-                            snap.quota_delta_bytes += q_delta;
+                            snap.transfer_rate_bps = 0.0;
+                            snap.eta_secs = None;
                             if let Some(seg) = snap.segments.first_mut() {
-                                seg.downloaded = downloaded;
-                                seg.info = "Receiving data...".to_string();
+                                seg.info = format!("Network lost — retrying in {delay}s ({attempt}/{max_retries})...");
                             }
-                            last_tick = now;
                         }
+                        if !sleep_with_cancel(delay, &control_rx).await {
+                            continue 'retry;
+                        }
+                        continue 'retry;
                     }
-                    Some(Err(e)) => {
-                        stream_err = Some(format!("Stream error: {e}"));
-                        break;
-                    }
-                    None => break,
-                }
-            }
+                };
 
-            if let Some(err_msg) = stream_err {
-                attempt += 1;
-                if attempt > max_retries {
-                    return Err(err_msg);
-                }
-                let delay = compute_retry_delay_secs(attempt, retry_base);
-                {
-                    let mut snap = snapshot.lock().unwrap();
-                    snap.transfer_rate_bps = 0.0;
-                    snap.eta_secs = None;
-                    if let Some(seg) = snap.segments.first_mut() {
-                        seg.info = format!("Network lost — retrying in {delay}s ({attempt}/{max_retries})...");
+                let status = resp.status();
+                if status != StatusCode::PARTIAL_CONTENT && !status.is_success() {
+                    if !is_retryable_status(status) {
+                        return Err(format!("HTTP {}", status.as_u16()));
                     }
-                }
-                if !sleep_with_cancel(delay, &control_rx).await {
-                    continue 'retry;
-                }
-                continue 'retry;
-            }
-
-            if let Some(sz) = total_size {
-                if downloaded < sz {
                     attempt += 1;
                     if attempt > max_retries {
-                        return Err("Connection closed early".to_string());
+                        return Err(format!("HTTP {}", status.as_u16()));
                     }
                     let delay = compute_retry_delay_secs(attempt, retry_base);
                     {
@@ -1055,9 +1011,170 @@ async fn run_download_job(
                     }
                     continue 'retry;
                 }
-            }
 
-            break 'retry;
+                if downloaded > 0 && status == StatusCode::OK {
+                    downloaded = 0;
+                    let _ = file.set_len(0);
+                    samples.clear();
+                    samples.push_back((Instant::now(), 0));
+                }
+
+                if total_size.is_none() {
+                    total_size = resp.content_length().map(|cl| downloaded + cl);
+                    let mut snap = snapshot.lock().unwrap();
+                    snap.total_size = total_size;
+                    if let (Some(sz), Some(seg)) = (total_size, snap.segments.first_mut()) {
+                        seg.end = sz.saturating_sub(1);
+                    }
+                }
+                {
+                    let mut snap = snapshot.lock().unwrap();
+                    if let Some(seg) = snap.segments.first_mut() {
+                        seg.info = "Receiving data...".to_string();
+                    }
+                }
+
+                let mut stream = resp.bytes_stream();
+                let mut stream_err: Option<String> = None;
+
+                loop {
+                    let sig = *control_rx.borrow();
+                    if sig == ControlSignal::Pause {
+                        let _ = file.sync_data();
+                        let mut snap = snapshot.lock().unwrap();
+                        snap.status = DownloadStatus::Paused;
+                        snap.downloaded = downloaded;
+                        snap.transfer_rate_bps = 0.0;
+                        snap.eta_secs = None;
+                        if let Some(seg) = snap.segments.first_mut() {
+                            seg.downloaded = downloaded;
+                            seg.info = "Paused".to_string();
+                        }
+                        return Ok(());
+                    }
+                    if sig == ControlSignal::Cancel {
+                        drop(file);
+                        let _ = std::fs::remove_file(&part_path);
+                        let mut snap = snapshot.lock().unwrap();
+                        snap.status = DownloadStatus::Paused;
+                        snap.transfer_rate_bps = 0.0;
+                        return Ok(());
+                    }
+
+                    if quota_enabled
+                        && initial_quota_used + session_bytes.load(Ordering::Relaxed) >= quota_limit_bytes
+                    {
+                        let _ = file.sync_data();
+                        let mut snap = snapshot.lock().unwrap();
+                        snap.status = DownloadStatus::Paused;
+                        snap.downloaded = downloaded;
+                        snap.transfer_rate_bps = 0.0;
+                        if let Some(seg) = snap.segments.first_mut() {
+                            seg.downloaded = downloaded;
+                            seg.info = "Download limit reached".to_string();
+                        }
+                        return Ok(());
+                    }
+
+                    match stream.next().await {
+                        Some(Ok(chunk)) => {
+                            let len = chunk.len() as u64;
+                            if len > 0 {
+                                attempt = 0;
+                            }
+                            write_at_offset(&file, downloaded, &chunk)
+                                .map_err(|e| format!("Disk write error: {e}"))?;
+                            downloaded += len;
+                            session_bytes.fetch_add(len, Ordering::Relaxed);
+                            throttle.consume(len).await;
+                            global_throttle.consume(len).await;
+
+                            let now = Instant::now();
+                            if now.duration_since(last_tick) >= Duration::from_millis(100) {
+                                samples.push_back((now, downloaded));
+                                while let Some((t, _)) = samples.front() {
+                                    if now.duration_since(*t) > Duration::from_secs(2) {
+                                        samples.pop_front();
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                let rate = compute_rate(&samples);
+                                let eta = total_size.and_then(|sz| {
+                                    if rate > 1.0 && sz > downloaded {
+                                        Some(((sz - downloaded) as f64 / rate) as u64)
+                                    } else {
+                                        None
+                                    }
+                                });
+                                let total_sess = session_bytes.load(Ordering::Relaxed);
+                                let q_delta = total_sess.saturating_sub(last_quota_flush);
+                                last_quota_flush = total_sess;
+
+                                let mut snap = snapshot.lock().unwrap();
+                                snap.downloaded = downloaded;
+                                snap.transfer_rate_bps = rate;
+                                snap.eta_secs = eta;
+                                snap.quota_delta_bytes += q_delta;
+                                if let Some(seg) = snap.segments.first_mut() {
+                                    seg.downloaded = downloaded;
+                                    seg.info = "Receiving data...".to_string();
+                                }
+                                last_tick = now;
+                            }
+                        }
+                        Some(Err(e)) => {
+                            stream_err = Some(format!("Stream error: {e}"));
+                            break;
+                        }
+                        None => break,
+                    }
+                }
+
+                if let Some(err_msg) = stream_err {
+                    attempt += 1;
+                    if attempt > max_retries {
+                        return Err(err_msg);
+                    }
+                    let delay = compute_retry_delay_secs(attempt, retry_base);
+                    {
+                        let mut snap = snapshot.lock().unwrap();
+                        snap.transfer_rate_bps = 0.0;
+                        snap.eta_secs = None;
+                        if let Some(seg) = snap.segments.first_mut() {
+                            seg.info = format!("Network lost — retrying in {delay}s ({attempt}/{max_retries})...");
+                        }
+                    }
+                    if !sleep_with_cancel(delay, &control_rx).await {
+                        continue 'retry;
+                    }
+                    continue 'retry;
+                }
+
+                if let Some(sz) = total_size {
+                    if downloaded < sz {
+                        attempt += 1;
+                        if attempt > max_retries {
+                            return Err("Connection closed early".to_string());
+                        }
+                        let delay = compute_retry_delay_secs(attempt, retry_base);
+                        {
+                            let mut snap = snapshot.lock().unwrap();
+                            snap.transfer_rate_bps = 0.0;
+                            snap.eta_secs = None;
+                            if let Some(seg) = snap.segments.first_mut() {
+                                seg.info = format!("Network lost — retrying in {delay}s ({attempt}/{max_retries})...");
+                            }
+                        }
+                        if !sleep_with_cancel(delay, &control_rx).await {
+                            continue 'retry;
+                        }
+                        continue 'retry;
+                    }
+                }
+
+                break 'retry;
+            }
         }
 
         let _ = file.sync_data();
@@ -1429,13 +1546,17 @@ async fn download_segment(
         };
 
         let status = resp.status();
-        if status != StatusCode::PARTIAL_CONTENT && !status.is_success() {
-            if !is_retryable_status(status) {
-                return Err(format!("HTTP {}", status.as_u16()));
+        let content_range = resp
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok());
+        if let Err((retryable, msg)) = validate_segment_response(status, req_start, content_range) {
+            if !retryable {
+                return Err(msg);
             }
             attempt += 1;
             if attempt > max_retries {
-                return Err(format!("HTTP {}", status.as_u16()));
+                return Err(msg);
             }
             let delay = compute_retry_delay_secs(attempt, retry_base);
             {
@@ -1763,6 +1884,44 @@ mod tests {
         assert!(!ok);
         assert!(elapsed < Duration::from_secs(2));
     }
+
+    #[test]
+    fn test_validate_segment_response() {
+        assert!(validate_segment_response(StatusCode::PARTIAL_CONTENT, 1024, Some("bytes 1024-2047/4096")).is_ok());
+        assert!(validate_segment_response(StatusCode::PARTIAL_CONTENT, 0, None).is_ok());
+        assert_eq!(
+            validate_segment_response(StatusCode::PARTIAL_CONTENT, 1024, Some("bytes 0-2047/4096")).unwrap_err().0,
+            false
+        );
+        assert!(validate_segment_response(StatusCode::OK, 0, None).is_ok());
+        let err = validate_segment_response(StatusCode::OK, 1024, None).unwrap_err();
+        assert!(!err.0);
+        assert!(err.1.contains("ignored Range"));
+        assert!(validate_segment_response(StatusCode::SERVICE_UNAVAILABLE, 1024, None).unwrap_err().0);
+        assert!(!validate_segment_response(StatusCode::NOT_FOUND, 1024, None).unwrap_err().0);
+    }
+
+    #[test]
+    fn test_build_ytdlp_proxy_url() {
+        let mut s = AppSettings::default();
+        assert!(build_ytdlp_proxy_url(&s).is_none());
+
+        s.proxy.mode = ProxyMode::Manual;
+        s.proxy.host = "proxy.local".to_string();
+        s.proxy.port = "3128".to_string();
+        s.proxy.username = "user@one".to_string();
+        s.proxy.password = "p:w/1".to_string();
+        let u = build_ytdlp_proxy_url(&s).unwrap();
+        assert_eq!(u, "http://user%40one:p%3Aw%2F1@proxy.local:3128");
+
+        s.proxy.use_socks = true;
+        s.proxy.socks_v5 = true;
+        s.proxy.socks_host = "127.0.0.1".to_string();
+        s.proxy.socks_port = "1080".to_string();
+        s.proxy.username.clear();
+        s.proxy.password.clear();
+        assert_eq!(build_ytdlp_proxy_url(&s).unwrap(), "socks5://127.0.0.1:1080");
+    }
 }
 
 fn parse_yt_progress_line(line: &str) -> Option<(u64, Option<u64>, f64, Option<u64>)> {
@@ -1911,22 +2070,8 @@ async fn run_ytdlp_download_job(
             cmd.arg("--add-header").arg(format!("Cookie: {}", ck.trim()));
         }
     }
-    if settings.proxy.mode == ProxyMode::Manual && !settings.proxy.host.trim().is_empty() {
-        let p = &settings.proxy;
-        let scheme = if p.use_socks { "socks5" } else { "http" };
-        let port = if p.use_socks {
-            if p.socks_port.trim().is_empty() { "1080" } else { p.socks_port.trim() }
-        } else if p.port.trim().is_empty() {
-            "8080"
-        } else {
-            p.port.trim()
-        };
-        let host = if p.use_socks && !p.socks_host.trim().is_empty() {
-            p.socks_host.trim()
-        } else {
-            p.host.trim()
-        };
-        cmd.arg("--proxy").arg(format!("{scheme}://{host}:{port}"));
+    if let Some(proxy_url) = build_ytdlp_proxy_url(&settings) {
+        cmd.arg("--proxy").arg(proxy_url);
     }
 
     cmd.arg(&target_url)

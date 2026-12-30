@@ -19,8 +19,8 @@ fn main() {
         ICC_TREEVIEW_CLASSES, INITCOMMONCONTROLSEX,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, FindWindowW, GetMessageW, PostMessageW, TranslateMessage, MSG,
-        WM_COMMAND, WM_KEYDOWN,
+        DispatchMessageW, FindWindowW, GetAncestor, GetMessageW, IsWindowVisible, PostMessageW,
+        TranslateMessage, GA_ROOT, MSG, WM_COMMAND, WM_KEYDOWN,
     };
 
     #[link(name = "kernel32")]
@@ -85,6 +85,9 @@ fn main() {
             if msg.message == WM_KEYDOWN
                 && msg.wParam == ('F' as usize)
                 && GetKeyState(0x11) < 0
+                && GetKeyState(0x12) >= 0
+                && IsWindowVisible(main_hwnd) != 0
+                && GetAncestor(msg.hwnd, GA_ROOT) == main_hwnd
             {
                 PostMessageW(main_hwnd, WM_COMMAND, ID_VIEW_SEARCH, 0);
                 continue;

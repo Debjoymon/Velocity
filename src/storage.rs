@@ -145,10 +145,49 @@ pub fn load_settings() -> AppSettings {
     AppSettings::default()
 }
 
+fn atomic_write_str(path: &Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("json.tmp");
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        f.flush()?;
+        let _ = f.sync_all();
+    }
+    let mut last_err = None;
+    for attempt in 0..3 {
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+            }
+        }
+    }
+    // Fallback if target is transiently locked against rename on Windows
+    match std::fs::copy(&tmp, path) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&tmp);
+            Ok(())
+        }
+        Err(_) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(last_err.unwrap_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::Other, "atomic write failed")
+            }))
+        }
+    }
+}
+
 pub fn save_settings(settings: &AppSettings) {
     let path = settings_path();
     if let Ok(json) = serde_json::to_string_pretty(settings) {
-        let _ = std::fs::write(path, json);
+        let _ = atomic_write_str(&path, &json);
     }
 }
 
@@ -178,7 +217,7 @@ pub fn load_downloads() -> Vec<DownloadItem> {
 pub fn save_downloads(items: &[DownloadItem]) {
     let path = downloads_path();
     if let Ok(json) = serde_json::to_string_pretty(items) {
-        let _ = std::fs::write(path, json);
+        let _ = atomic_write_str(&path, &json);
     }
 }
 
@@ -232,9 +271,17 @@ pub fn run_completion_power_action(mode: ShutdownMode) {
         match mode {
             ShutdownMode::None => {}
             ShutdownMode::Sleep => {
-                let _ = std::process::Command::new("rundll32.exe")
-                    .args(["powrprof.dll,SetSuspendState", "0,1,0"])
-                    .spawn();
+                #[link(name = "powrprof")]
+                extern "system" {
+                    fn SetSuspendState(
+                        hibernate: u8,
+                        force: u8,
+                        wakeup_events_disabled: u8,
+                    ) -> u8;
+                }
+                unsafe {
+                    SetSuspendState(0, 0, 0);
+                }
             }
             ShutdownMode::Hibernate => {
                 let _ = std::process::Command::new("shutdown")
@@ -531,5 +578,19 @@ mod tests {
             format_startup_command(p),
             "\"C:\\Program Files\\Velocity\\Velocity.exe\" --onboot"
         );
+    }
+
+    #[test]
+    fn test_atomic_write_str() {
+        let dir = std::env::temp_dir().join(format!("vel_atomic_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let target = dir.join("downloads.json");
+        atomic_write_str(&target, "{\"a\":1}").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "{\"a\":1}");
+        assert!(!target.with_extension("json.tmp").exists());
+        atomic_write_str(&target, "{\"a\":2,\"b\":true}").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "{\"a\":2,\"b\":true}");
+        assert!(!target.with_extension("json.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

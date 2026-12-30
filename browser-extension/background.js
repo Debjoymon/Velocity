@@ -21,6 +21,9 @@ const tabMediaMap = new Map();
 const tabYtMediaMap = new Map();
 const recentlyCaptured = new Map();
 const capturedDownloadIds = new Set();
+const inFlightDownloadIds = new Set();
+const inFlightUrls = new Set();
+let lastOfflineAt = 0;
 
 const MEDIA_EXT_RE = /\.(mp4|webm|mkv|m4v|mov|flv|avi|wmv|mp3|m4a|aac|ogg|opus|wav|flac|m3u8|mpd)(\?.*|#.*)?$/i;
 const STREAM_EXT_RE = /\.(m3u8|mpd)(\?.*|#.*)?$/i;
@@ -52,6 +55,7 @@ async function fetchBridgeConfig(force = false) {
   try {
     const res = await fetch(`${BRIDGE}/config`, { method: "GET" });
     if (res.ok) {
+      lastOfflineAt = 0;
       const data = await res.json();
       cachedConfig = { ...DEFAULT_CONFIG, ...data };
       lastConfigAt = now;
@@ -73,9 +77,11 @@ async function isBridgeReady() {
   try {
     const res = await fetch(`${BRIDGE}/ping`, { method: "GET" });
     if (!res.ok) return false;
+    lastOfflineAt = 0;
     const data = await res.json();
     return Boolean(data && data.enabled);
   } catch {
+    lastOfflineAt = Date.now();
     return false;
   }
 }
@@ -144,7 +150,8 @@ async function sendCapture({
   content_length = null,
 }) {
   if (!isHttpUrl(url)) return false;
-  if (!skipDedup && isRecentlyCaptured(url)) return true;
+  if (!skipDedup && (isRecentlyCaptured(url) || inFlightUrls.has(url))) return true;
+  if (Date.now() - lastOfflineAt < 2000 && !skipDedup) return false;
 
   const cookies = await getCookieHeader(url, referrer);
   const userAgent =
@@ -152,8 +159,9 @@ async function sendCapture({
       ? navigator.userAgent
       : null;
 
+  inFlightUrls.add(url);
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 2500);
+  const timer = setTimeout(() => ctrl.abort(), 800);
   try {
     const resp = await fetch(`${BRIDGE}/capture`, {
       method: "POST",
@@ -173,13 +181,16 @@ async function sendCapture({
       }),
     });
     if (resp.ok) {
+      lastOfflineAt = 0;
       markCaptured(url);
       return true;
     }
     return false;
   } catch {
+    lastOfflineAt = Date.now();
     return false;
   } finally {
+    inFlightUrls.delete(url);
     clearTimeout(timer);
   }
 }
@@ -317,42 +328,57 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 // Intercept browser downloads immediately (pause synchronously before async IPC!)
 async function handleBrowserDownload(item, isFallback = false) {
   if (!item || typeof item.id !== "number") return;
-  if (capturedDownloadIds.has(item.id)) return;
+  if (capturedDownloadIds.has(item.id) || inFlightDownloadIds.has(item.id)) return;
   const targetUrl = item.finalUrl || item.url;
   if (!isHttpUrl(targetUrl)) return;
 
-  // Pause synchronously BEFORE any await so tiny/fast files don't finish before Velocity catches them
+  // Claim synchronously before any await so onCreated + onDeterminingFilename don't race
+  inFlightDownloadIds.add(item.id);
   let paused = false;
   try {
-    chrome.downloads.pause(item.id, () => {
-      void chrome.runtime.lastError;
+    // Pause synchronously BEFORE any await so tiny/fast files don't finish before Velocity catches them
+    try {
+      chrome.downloads.pause(item.id, () => {
+        void chrome.runtime.lastError;
+      });
+      paused = true;
+    } catch {
+      // Ignore
+    }
+
+    const { enabled } = await getLocalPrefs();
+    if (!enabled) {
+      if (paused) chrome.downloads.resume(item.id, () => { void chrome.runtime.lastError; });
+      return;
+    }
+
+    const ok = await sendCapture({
+      url: targetUrl,
+      filename: item.filename || null,
+      referrer: item.referrer || null,
+      skipDedup: false,
     });
-    paused = true;
-  } catch {
-    // Ignore
-  }
 
-  const { enabled } = await getLocalPrefs();
-  if (!enabled) {
-    if (paused) chrome.downloads.resume(item.id, () => { void chrome.runtime.lastError; });
-    return;
-  }
-
-  const ok = await sendCapture({
-    url: targetUrl,
-    filename: item.filename || null,
-    referrer: item.referrer || null,
-    skipDedup: !isFallback && false,
-  });
-
-  if (ok) {
-    capturedDownloadIds.add(item.id);
-    chrome.downloads.cancel(item.id, () => {
-      void chrome.runtime.lastError;
-      chrome.downloads.erase({ id: item.id }, () => { void chrome.runtime.lastError; });
-    });
-  } else if (paused) {
-    chrome.downloads.resume(item.id, () => { void chrome.runtime.lastError; });
+    if (ok) {
+      if (capturedDownloadIds.size > 500) {
+        const dropCount = capturedDownloadIds.size - 250;
+        let dropped = 0;
+        for (const oldId of capturedDownloadIds) {
+          capturedDownloadIds.delete(oldId);
+          dropped += 1;
+          if (dropped >= dropCount) break;
+        }
+      }
+      capturedDownloadIds.add(item.id);
+      chrome.downloads.cancel(item.id, () => {
+        void chrome.runtime.lastError;
+        chrome.downloads.erase({ id: item.id }, () => { void chrome.runtime.lastError; });
+      });
+    } else if (paused) {
+      chrome.downloads.resume(item.id, () => { void chrome.runtime.lastError; });
+    }
+  } finally {
+    inFlightDownloadIds.delete(item.id);
   }
 }
 

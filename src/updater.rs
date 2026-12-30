@@ -257,8 +257,8 @@ pub async fn check_github_update(
     let token = resolve_token(&configured_token);
 
     let urls = [
-        format!("https://api.github.com/repos/{repo}/releases/tags/v1.0.0"),
         format!("https://api.github.com/repos/{repo}/releases/latest"),
+        format!("https://api.github.com/repos/{repo}/releases/tags/v1.0.0"),
     ];
 
     let mut chosen: Option<GhRelease> = None;
@@ -418,27 +418,19 @@ pub async fn download_and_stage_update(
     Ok(new_path)
 }
 
-#[cfg(windows)]
-pub fn spawn_self_replace_and_relaunch(new_exe: &Path) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub fn build_update_cmd_script(cur: &str, new_exe: &str, bak: &str, pid: u32) -> String {
+    let cur_s = cur.replace('%', "%%");
+    let new_s = new_exe.replace('%', "%%");
+    let bak_s = bak.replace('%', "%%");
 
-    let cur_exe = std::env::current_exe().map_err(|e| format!("Cannot locate current exe: {e}"))?;
-    let bak_exe = cur_exe.with_extension("exe.bak");
-    let pid = std::process::id();
-    let script_path = std::env::temp_dir().join("velocity_apply_update.cmd");
-
-    let cur_s = cur_exe.to_string_lossy();
-    let new_s = new_exe.to_string_lossy();
-    let bak_s = bak_exe.to_string_lossy();
-
-    let script = format!(
+    format!(
         "@echo off\r\n\
+         chcp 65001 >nul\r\n\
          set \"CUR={cur_s}\"\r\n\
          set \"NEW={new_s}\"\r\n\
          set \"BAK={bak_s}\"\r\n\
          for /L %%i in (1,1,40) do (\r\n\
-           tasklist /FI \"PID eq {pid}\" 2>nul | find \"{pid}\" >nul\r\n\
+           tasklist /FI \"PID eq {pid}\" /NH 2>nul | find \"{pid}\" >nul\r\n\
            if errorlevel 1 goto apply\r\n\
            timeout /t 1 /nobreak >nul\r\n\
          )\r\n\
@@ -455,6 +447,24 @@ pub fn spawn_self_replace_and_relaunch(new_exe: &Path) -> Result<(), String> {
          :relaunch\r\n\
          start \"\" \"%CUR%\"\r\n\
          del /f /q \"%~f0\" >nul 2>&1\r\n"
+    )
+}
+
+#[cfg(windows)]
+pub fn spawn_self_replace_and_relaunch(new_exe: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let cur_exe = std::env::current_exe().map_err(|e| format!("Cannot locate current exe: {e}"))?;
+    let bak_exe = cur_exe.with_extension("exe.bak");
+    let pid = std::process::id();
+    let script_path = std::env::temp_dir().join("velocity_apply_update.cmd");
+
+    let script = build_update_cmd_script(
+        &cur_exe.to_string_lossy(),
+        &new_exe.to_string_lossy(),
+        &bak_exe.to_string_lossy(),
+        pid,
     );
 
     std::fs::write(&script_path, script)
@@ -497,5 +507,18 @@ mod tests {
         assert!(is_valid_pe_exe(b"MZ\x90\x00"));
         assert!(!is_valid_pe_exe(b"<!DOCTYPE html>"));
         assert!(!is_valid_pe_exe(b"M"));
+    }
+
+    #[test]
+    fn test_build_update_cmd_script() {
+        let s = build_update_cmd_script(
+            r"C:\Apps\100% বাংলা\Velocity.exe",
+            r"C:\Apps\100% বাংলা\Velocity.exe.new",
+            r"C:\Apps\100% বাংলা\Velocity.exe.bak",
+            4321,
+        );
+        assert!(s.contains("chcp 65001 >nul"));
+        assert!(s.contains(r"C:\Apps\100%% বাংলা\Velocity.exe"));
+        assert!(s.contains("tasklist /FI \"PID eq 4321\" /NH"));
     }
 }

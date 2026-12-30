@@ -111,6 +111,40 @@ async fn read_full_http_request(socket: &mut TcpStream) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
+pub fn extract_origin_header(raw_http: &str) -> Option<&str> {
+    let header_block = raw_http
+        .split_once("\r\n\r\n")
+        .map(|(h, _)| h)
+        .unwrap_or(raw_http);
+    for line in header_block.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("origin") {
+                let val = v.trim();
+                if !val.is_empty() {
+                    return Some(val);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn is_allowed_origin(origin: Option<&str>) -> bool {
+    let Some(o) = origin else {
+        return true;
+    };
+    if o.contains('\r') || o.contains('\n') {
+        return false;
+    }
+    let low = o.to_ascii_lowercase();
+    low.starts_with("chrome-extension://")
+        || low.starts_with("moz-extension://")
+        || low.starts_with("extension://")
+        || low.starts_with("edge-extension://")
+        || low.starts_with("http://127.0.0.1")
+        || low.starts_with("http://localhost")
+}
+
 pub fn spawn_capture_bridge(
     runtime: tokio::runtime::Handle,
     port: u16,
@@ -134,12 +168,32 @@ pub fn spawn_capture_bridge(
             let enabled_c = enabled_flag.clone();
             let settings_c = settings_shared.clone();
             tokio::spawn(async move {
-                let Some(raw) = read_full_http_request(&mut socket).await else {
+                let Ok(Some(raw)) = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    read_full_http_request(&mut socket),
+                )
+                .await
+                else {
                     return;
                 };
                 let first_line = raw.lines().next().unwrap_or("");
+                let origin = extract_origin_header(&raw);
+                if !is_allowed_origin(origin) {
+                    let body = r#"{"ok":false,"error":"forbidden"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    return;
+                }
 
-                let cors_headers = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\n";
+                let cors_headers = match origin {
+                    Some(o) => format!(
+                        "Access-Control-Allow-Origin: {o}\r\nVary: Origin\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\n"
+                    ),
+                    None => "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\n".to_string(),
+                };
 
                 if first_line.starts_with("OPTIONS ") {
                     let resp = format!("HTTP/1.1 204 No Content\r\n{cors_headers}Content-Length: 0\r\n\r\n");
@@ -151,7 +205,7 @@ pub fn spawn_capture_bridge(
                     let enabled = enabled_c.load(Ordering::Relaxed);
                     let body = serde_json::json!({
                         "app": "Velocity",
-                        "version": "1.1.0",
+                        "version": crate::updater::BUILD_VERSION,
                         "enabled": enabled
                     })
                     .to_string();
@@ -408,5 +462,20 @@ mod tests {
         assert!(!p.yt_audio_only);
         assert_eq!(p.yt_itag, Some(137));
         assert_eq!(p.content_length, Some(88290099));
+    }
+
+    #[test]
+    fn test_origin_extraction_and_allowlist() {
+        let raw = "GET /ping HTTP/1.1\r\nHost: 127.0.0.1:17420\r\nOrigin: chrome-extension://abcdef\r\n\r\n";
+        assert_eq!(extract_origin_header(raw), Some("chrome-extension://abcdef"));
+        assert!(is_allowed_origin(None));
+        assert!(is_allowed_origin(Some("chrome-extension://abcdef")));
+        assert!(is_allowed_origin(Some("edge-extension://12345")));
+        assert!(is_allowed_origin(Some("moz-extension://xyz")));
+        assert!(is_allowed_origin(Some("http://127.0.0.1:17420")));
+        assert!(is_allowed_origin(Some("http://localhost:3000")));
+        assert!(!is_allowed_origin(Some("https://evil.example")));
+        assert!(!is_allowed_origin(Some("http://evil.example")));
+        assert!(!is_allowed_origin(Some("chrome-extension://abc\r\nX-Injected: 1")));
     }
 }
