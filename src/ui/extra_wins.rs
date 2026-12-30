@@ -850,10 +850,24 @@ unsafe extern "system" fn ext_setup_proc(
                     let _ = open::that(dir);
                 }
                 IDC_EXT_CHROME => {
-                    let _ = open_browser_extensions_page("chrome");
+                    if !open_browser_extensions_page("chrome") {
+                        MessageBoxW(
+                            hwnd,
+                            to_wide("Google Chrome was not found on this PC.\nThe extension folder path has been copied to your clipboard.").as_ptr(),
+                            to_wide("Velocity Extension").as_ptr(),
+                            MB_OK | MB_ICONINFORMATION,
+                        );
+                    }
                 }
                 IDC_EXT_EDGE => {
-                    let _ = open_browser_extensions_page("edge");
+                    if !open_browser_extensions_page("edge") {
+                        MessageBoxW(
+                            hwnd,
+                            to_wide("Microsoft Edge was not found on this PC.\nThe extension folder path has been copied to your clipboard.").as_ptr(),
+                            to_wide("Velocity Extension").as_ptr(),
+                            MB_OK | MB_ICONINFORMATION,
+                        );
+                    }
                 }
                 IDC_EXT_HIDE => {
                     let chk_hwnd = GetDlgItem(hwnd, IDC_EXT_HIDE as i32);

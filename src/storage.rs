@@ -87,6 +87,231 @@ pub fn is_extension_installed_in_browser(_browser: &str) -> bool {
     false
 }
 
+pub fn browser_spec(browser: &str) -> Option<(&'static str, &'static str)> {
+    match browser.to_ascii_lowercase().as_str() {
+        "chrome" => Some(("chrome.exe", "chrome://extensions")),
+        "edge" => Some(("msedge.exe", "edge://extensions")),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+fn find_browser_exe(browser: &str) -> Option<PathBuf> {
+    use winreg::enums::*;
+    use winreg::RegKey;
+
+    let (exe_name, _) = browser_spec(browser)?;
+    let subkey = format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe_name}");
+    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        if let Ok(key) = RegKey::predef(root).open_subkey(&subkey) {
+            if let Ok(val) = key.get_value::<String, _>("") {
+                let cleaned = val.trim().trim_matches('"');
+                let p = PathBuf::from(cleaned);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+
+    let rel = match browser.to_ascii_lowercase().as_str() {
+        "chrome" => r"Google\Chrome\Application\chrome.exe",
+        "edge" => r"Microsoft\Edge\Application\msedge.exe",
+        _ => return None,
+    };
+    for env_key in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+        if let Ok(base) = std::env::var(env_key) {
+            let p = PathBuf::from(base).join(rel);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+
+    find_on_path(exe_name)
+}
+
+#[cfg(windows)]
+mod browser_win32 {
+    use std::path::Path;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowTextW,
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow,
+        SW_RESTORE,
+    };
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> HANDLE;
+        fn QueryFullProcessImageNameW(
+            h_process: HANDLE,
+            dw_flags: u32,
+            lp_exe_name: *mut u16,
+            lpdw_size: *mut u32,
+        ) -> i32;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        pub fn AllowSetForegroundWindow(dw_process_id: u32) -> i32;
+    }
+
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+    struct SearchCtx {
+        target_basename_lower: String,
+        found: Option<HWND>,
+    }
+
+    pub fn window_title(hwnd: HWND) -> String {
+        let mut buf = [0u16; 512];
+        let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if len <= 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..len as usize])
+    }
+
+    fn process_basename_lower(pid: u32) -> Option<String> {
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return None;
+            }
+            let mut buf = [0u16; 1024];
+            let mut size = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut size);
+            CloseHandle(h);
+            if ok == 0 || size == 0 {
+                return None;
+            }
+            let full = String::from_utf16_lossy(&buf[..size as usize]);
+            Path::new(&full)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        }
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> i32 {
+        let ctx = &mut *(lparam as *mut SearchCtx);
+        if IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let mut cls = [0u16; 64];
+        let clen = GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32);
+        if clen <= 0 {
+            return 1;
+        }
+        let cls_name = String::from_utf16_lossy(&cls[..clen as usize]);
+        if cls_name != "Chrome_WidgetWin_1" {
+            return 1;
+        }
+        let mut rect: RECT = std::mem::zeroed();
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return 1;
+        }
+        if (rect.right - rect.left) < 300 || (rect.bottom - rect.top) < 200 {
+            return 1;
+        }
+        if window_title(hwnd).trim().is_empty() {
+            return 1;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 {
+            return 1;
+        }
+        if let Some(base) = process_basename_lower(pid) {
+            if base == ctx.target_basename_lower {
+                ctx.found = Some(hwnd);
+                return 0;
+            }
+        }
+        1
+    }
+
+    pub fn find_browser_main_window(exe_basename_lower: &str) -> Option<HWND> {
+        let mut ctx = SearchCtx {
+            target_basename_lower: exe_basename_lower.to_ascii_lowercase(),
+            found: None,
+        };
+        unsafe {
+            EnumWindows(Some(enum_cb), &mut ctx as *mut SearchCtx as LPARAM);
+        }
+        ctx.found
+    }
+
+    fn key_input(vk: u16, scan: u16, flags: u32) -> INPUT {
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: scan,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        }
+    }
+
+    pub fn send_url_to_omnibox(hwnd: HWND, url: &str) {
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+            SetForegroundWindow(hwnd);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(160));
+        if unsafe { GetForegroundWindow() } != hwnd {
+            return;
+        }
+
+        let ctrl_l = [
+            key_input(0x11, 0, 0),
+            key_input(0x4C, 0, 0),
+            key_input(0x4C, 0, KEYEVENTF_KEYUP),
+            key_input(0x11, 0, KEYEVENTF_KEYUP),
+        ];
+        unsafe {
+            SendInput(
+                ctrl_l.len() as u32,
+                ctrl_l.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+
+        let mut text_inputs = Vec::with_capacity(url.encode_utf16().count() * 2);
+        for cu in url.encode_utf16() {
+            text_inputs.push(key_input(0, cu, KEYEVENTF_UNICODE));
+            text_inputs.push(key_input(0, cu, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+        }
+        unsafe {
+            SendInput(
+                text_inputs.len() as u32,
+                text_inputs.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+
+        let enter = [key_input(0x0D, 0, 0), key_input(0x0D, 0, KEYEVENTF_KEYUP)];
+        unsafe {
+            SendInput(
+                enter.len() as u32,
+                enter.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            );
+        }
+    }
+}
+
 pub fn open_browser_extensions_page(browser: &str) -> bool {
     if let Ok(dir) = sync_embedded_extension() {
         if let Ok(mut cb) = arboard::Clipboard::new() {
@@ -96,37 +321,61 @@ pub fn open_browser_extensions_page(browser: &str) -> bool {
 
     #[cfg(windows)]
     {
-        let (candidates, url, fallback_cmd) = match browser.to_ascii_lowercase().as_str() {
-            "chrome" => (
-                vec![
-                    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-                    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-                ],
-                "chrome://extensions",
-                "chrome",
-            ),
-            "edge" => (
-                vec![
-                    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-                    r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-                ],
-                "edge://extensions",
-                "msedge",
-            ),
-            _ => return false,
+        let Some((exe_name, url)) = browser_spec(browser) else {
+            return false;
+        };
+        let Some(exe_path) = find_browser_exe(browser) else {
+            return false;
         };
 
-        for exe in candidates {
-            if Path::new(exe).exists() {
-                if std::process::Command::new(exe).arg(url).spawn().is_ok() {
-                    return true;
-                }
-            }
+        let already_running = browser_win32::find_browser_main_window(exe_name).is_some();
+        unsafe {
+            browser_win32::AllowSetForegroundWindow(0xFFFF_FFFF);
         }
-        return std::process::Command::new("cmd")
-            .args(["/C", "start", "", fallback_cmd, url])
-            .spawn()
-            .is_ok();
+
+        let mut cmd = std::process::Command::new(&exe_path);
+        if already_running {
+            cmd.args(["--new-tab", "about:blank"]);
+        } else {
+            cmd.arg("about:blank");
+        }
+        if cmd.spawn().is_err() {
+            return false;
+        }
+
+        let exe_name_owned = exe_name.to_string();
+        let url_owned = url.to_string();
+        std::thread::spawn(move || {
+            let mut hwnd_opt = None;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            while std::time::Instant::now() < deadline {
+                if let Some(h) = browser_win32::find_browser_main_window(&exe_name_owned) {
+                    hwnd_opt = Some(h);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+            let Some(hwnd) = hwnd_opt else {
+                return;
+            };
+            std::thread::sleep(std::time::Duration::from_millis(if already_running {
+                450
+            } else {
+                900
+            }));
+            browser_win32::send_url_to_omnibox(hwnd, &url_owned);
+
+            // Safety retry once for slower PCs if still sitting on blank/new tab
+            std::thread::sleep(std::time::Duration::from_millis(1200));
+            let title_low = browser_win32::window_title(hwnd).to_ascii_lowercase();
+            if !title_low.contains("extension")
+                && (title_low.contains("about:blank") || title_low.contains("new tab"))
+            {
+                browser_win32::send_url_to_omnibox(hwnd, &url_owned);
+            }
+        });
+
+        true
     }
     #[cfg(not(windows))]
     {
@@ -592,5 +841,13 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "{\"a\":2,\"b\":true}");
         assert!(!target.with_extension("json.tmp").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_browser_spec() {
+        assert_eq!(browser_spec("chrome"), Some(("chrome.exe", "chrome://extensions")));
+        assert_eq!(browser_spec("Chrome"), Some(("chrome.exe", "chrome://extensions")));
+        assert_eq!(browser_spec("edge"), Some(("msedge.exe", "edge://extensions")));
+        assert_eq!(browser_spec("firefox"), None);
     }
 }
