@@ -27,6 +27,42 @@ jobs:
       - name: Build release binary
         run: cargo build --release --verbose
 
+      - name: Sign release binary (optional)
+        shell: pwsh
+        env:
+          CERT_B64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          CERT_PWD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:CERT_B64) -or [string]::IsNullOrWhiteSpace($env:CERT_PWD)) {
+            Write-Host "Code-signing secrets not configured; skipping signing."
+            exit 0
+          }
+          $signtool = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signtool) {
+            throw "signtool.exe not found under Windows Kits\10\bin."
+          }
+          $pfx = Join-Path $env:RUNNER_TEMP "velocity-sign.pfx"
+          try {
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:CERT_B64.Trim()))
+            $certPwd = $env:CERT_PWD.Trim()
+            & $signtool sign /f $pfx /p $certPwd /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /d "Velocity Download Manager" /du "https://github.com/Debjoymon/Velocity" "target\release\Velocity.exe"
+            if ($LASTEXITCODE -ne 0) {
+              throw "signtool sign failed with exit code $LASTEXITCODE"
+            }
+            $sig = Get-AuthenticodeSignature "target\release\Velocity.exe"
+            if (-not $sig.SignerCertificate) {
+              throw "Signature missing after signing."
+            }
+            if ($sig.Status -eq 'NotSigned' -or $sig.Status -eq 'HashMismatch') {
+              throw "Invalid signature status: $($sig.Status)"
+            }
+            Write-Host "Signed by: $($sig.SignerCertificate.Subject) | Thumbprint: $($sig.SignerCertificate.Thumbprint) | Status: $($sig.Status)"
+          } finally {
+            Remove-Item -Path $pfx -Force -ErrorAction SilentlyContinue
+          }
+
       - name: Package release files
         shell: pwsh
         run: |
