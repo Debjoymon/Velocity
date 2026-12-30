@@ -10,7 +10,10 @@ use crate::ui::progress_win::open_progress_window;
 use crate::ui::raster::file_icon_kind_for;
 use crate::ui::state::{
     BatchWinState, PropertiesWinState, RefreshAddrWinState, SchedulerWinState,
-    SpeedLimiterWinState, APP, BG_BRUSH,
+    SpeedLimiterWinState, UpdaterWinState, APP, BG_BRUSH,
+};
+use crate::updater::{
+    spawn_self_replace_and_relaunch, UpdateEvent, BUILD_DATE, BUILD_SHA, BUILD_VERSION,
 };
 use crate::ui::win32_util::{
     bring_window_to_front, center_rect, create_child, get_hinstance, get_window_text, lv_add_col,
@@ -2024,6 +2027,486 @@ unsafe extern "system" fn speed_limiter_proc(
                     a.speed_limiter_win = None;
                 }
             });
+            DestroyWindow(hwnd);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+// ---------- In-App Auto-Updater Window ----------
+const PBM_SETRANGE32: u32 = 0x0406;
+const PBM_SETPOS: u32 = 0x0402;
+
+const IDC_UPD_CHECK: usize = 5701;
+const IDC_UPD_INSTALL: usize = 5702;
+const IDC_UPD_OPEN_WEB: usize = 5703;
+const IDC_UPD_CLOSE: usize = 5704;
+
+pub fn handle_update_event(main_hwnd: HWND, ev: UpdateEvent) {
+    match ev {
+        UpdateEvent::CheckDone { silent, result } => {
+            let ui_handles = APP.with(|c| {
+                let opt = c.borrow();
+                let a = opt.as_ref()?;
+                let uw = a.updater_win.as_ref()?;
+                Some((uw.status_lbl, uw.details_lbl, uw.check_btn, uw.install_btn))
+            });
+            match ui_handles {
+                Some((status_lbl, details_lbl, check_btn, install_btn)) => {
+                    match result {
+                        Ok(info) => {
+                            let mb = info.asset_size as f64 / (1024.0 * 1024.0);
+                            let short_sha = if info.local_sha256.len() >= 8 {
+                                &info.local_sha256[..8]
+                            } else {
+                                &info.local_sha256
+                            };
+                            let detail = format!(
+                                "Release: {} ({:.2} MB)  |  Local SHA: {}  |  Updated: {}",
+                                info.tag_name,
+                                mb,
+                                short_sha,
+                                if info.updated_at.len() >= 10 {
+                                    &info.updated_at[..10]
+                                } else {
+                                    &info.updated_at
+                                }
+                            );
+                            let avail = info.update_available;
+                            APP.with(|c| {
+                                if let Some(uw) = c.borrow_mut().as_mut().and_then(|a| a.updater_win.as_mut()) {
+                                    uw.latest = Some(info);
+                                    uw.busy = false;
+                                }
+                            });
+                            set_window_text(
+                                status_lbl,
+                                if avail {
+                                    "A new Velocity update is available! Click 'Update & Restart'."
+                                } else {
+                                    "You are running the latest version of Velocity."
+                                },
+                            );
+                            set_window_text(details_lbl, &detail);
+                            unsafe {
+                                windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(check_btn, 1);
+                                windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
+                                    install_btn,
+                                    if avail { 1 } else { 0 },
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            APP.with(|c| {
+                                if let Some(uw) = c.borrow_mut().as_mut().and_then(|a| a.updater_win.as_mut()) {
+                                    uw.latest = None;
+                                    uw.busy = false;
+                                }
+                            });
+                            set_window_text(status_lbl, &err);
+                            set_window_text(details_lbl, "");
+                            unsafe {
+                                windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(check_btn, 1);
+                                windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(install_btn, 0);
+                            }
+                        }
+                    }
+                }
+                None => {
+                    if silent {
+                        if let Ok(info) = result {
+                            if info.update_available {
+                                crate::ui::main_win::notify_update_available(
+                                    main_hwnd,
+                                    "Velocity Update Available! Open Help -> Check for updates to install.",
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        UpdateEvent::DownloadProgress { downloaded, total } => {
+            let handles = APP.with(|c| {
+                let opt = c.borrow();
+                let uw = opt.as_ref()?.updater_win.as_ref()?;
+                Some((uw.status_lbl, uw.pbar))
+            });
+            if let Some((status_lbl, pbar)) = handles {
+                let pct = if total > 0 {
+                    ((downloaded as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as u32
+                } else {
+                    0
+                };
+                let permille = if total > 0 {
+                    ((downloaded as f64 / total as f64) * 1000.0).clamp(0.0, 1000.0) as usize
+                } else {
+                    0
+                };
+                let txt = format!(
+                    "Downloading update... {} / {} ({pct}%)",
+                    format_size(downloaded),
+                    format_size(total)
+                );
+                set_window_text(status_lbl, &txt);
+                unsafe {
+                    SendMessageW(pbar, PBM_SETPOS, permille, 0);
+                }
+            }
+        }
+        UpdateEvent::InstallReady(res) => match res {
+            Ok(new_exe) => match spawn_self_replace_and_relaunch(&new_exe) {
+                Ok(()) => {
+                    APP.with(|c| {
+                        if let Some(a) = c.borrow_mut().as_mut() {
+                            a.force_exit = true;
+                        }
+                    });
+                    unsafe {
+                        windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                            main_hwnd,
+                            WM_CLOSE,
+                            0,
+                            0,
+                        );
+                    }
+                }
+                Err(err) => {
+                    let handles = APP.with(|c| {
+                        let mut opt = c.borrow_mut();
+                        let uw = opt.as_mut()?.updater_win.as_mut()?;
+                        uw.busy = false;
+                        Some((uw.status_lbl, uw.check_btn, uw.install_btn))
+                    });
+                    if let Some((status_lbl, check_btn, install_btn)) = handles {
+                        set_window_text(status_lbl, &err);
+                        unsafe {
+                            windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(check_btn, 1);
+                            windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(install_btn, 1);
+                        }
+                    }
+                }
+            },
+            Err(err) => {
+                let handles = APP.with(|c| {
+                    let mut opt = c.borrow_mut();
+                    let uw = opt.as_mut()?.updater_win.as_mut()?;
+                    uw.busy = false;
+                    Some((uw.status_lbl, uw.check_btn, uw.install_btn))
+                });
+                if let Some((status_lbl, check_btn, install_btn)) = handles {
+                    set_window_text(status_lbl, &err);
+                    unsafe {
+                        windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(check_btn, 1);
+                        windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(install_btn, 1);
+                    }
+                }
+            }
+        },
+    }
+}
+
+pub fn open_updater_window(_owner: HWND) {
+    let existing = APP.with(|c| {
+        c.borrow()
+            .as_ref()
+            .and_then(|a| a.updater_win.as_ref().map(|u| u.hwnd))
+    });
+    if let Some(h) = existing {
+        bring_window_to_front(h);
+        return;
+    }
+
+    let (repo, token, auto_chk_val, font, font_bold, icon_sm) = APP.with(|c| {
+        let opt = c.borrow();
+        let a = opt.as_ref().unwrap();
+        (
+            a.settings.updater.repo.clone(),
+            a.settings.updater.github_token.clone(),
+            a.settings.updater.auto_check_on_startup,
+            a.font_opt,
+            a.font_opt_bold,
+            a.icons.app_icon_small,
+        )
+    });
+
+    let hinst = get_hinstance();
+    let cls = to_wide("VelocityUpdaterWnd");
+    unsafe {
+        RegisterClassExW(&WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(updater_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: null_mut(),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: CreateSolidBrush(rgb(240, 240, 240)),
+            lpszMenuName: null(),
+            lpszClassName: cls.as_ptr(),
+            hIconSm: null_mut(),
+        });
+
+        let w = 516;
+        let h = 362;
+        let (x, y) = center_rect(w, h);
+        let hwnd = CreateWindowExW(
+            0,
+            cls.as_ptr(),
+            to_wide("Check for Updates").as_ptr(),
+            WS_CAPTION | WS_SYSMENU,
+            x,
+            y,
+            w,
+            h,
+            null_mut(),
+            null_mut(),
+            hinst,
+            null_mut(),
+        );
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, icon_sm as isize);
+
+        create_child(0, "STATIC", "Velocity Auto-Updater", WS_CHILD | WS_VISIBLE, 16, 14, 470, 20, hwnd, 0, font_bold);
+        let cur_line = format!("Current build: v{BUILD_VERSION} ({BUILD_SHA}, {BUILD_DATE})");
+        create_child(0, "STATIC", &cur_line, WS_CHILD | WS_VISIBLE, 16, 36, 470, 18, hwnd, 0, font);
+
+        let status_lbl = create_child(
+            0,
+            "STATIC",
+            "Checking GitHub Releases for updates...",
+            WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
+            16,
+            62,
+            470,
+            34,
+            hwnd,
+            0,
+            font,
+        );
+        let details_lbl = create_child(
+            0,
+            "STATIC",
+            "",
+            WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
+            16,
+            98,
+            470,
+            18,
+            hwnd,
+            0,
+            font,
+        );
+        let pbar = create_child(
+            0,
+            "msctls_progress32",
+            "",
+            WS_CHILD | WS_VISIBLE,
+            16,
+            122,
+            468,
+            18,
+            hwnd,
+            0,
+            font,
+        );
+        SendMessageW(pbar, PBM_SETRANGE32, 0, 1000);
+        SendMessageW(pbar, PBM_SETPOS, 0, 0);
+
+        create_child(0, "BUTTON", "GitHub Release Access", WS_CHILD | WS_VISIBLE | BS_GROUPBOX as u32, 16, 152, 468, 118, hwnd, 0, font);
+        create_child(0, "STATIC", "Repository:", WS_CHILD | WS_VISIBLE, 30, 178, 130, 18, hwnd, 0, font);
+        let repo_edit = create_child(
+            0,
+            "EDIT",
+            &repo,
+            WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL as u32,
+            194,
+            175,
+            274,
+            23,
+            hwnd,
+            0,
+            font,
+        );
+        create_child(0, "STATIC", "GitHub Token (private repo):", WS_CHILD | WS_VISIBLE, 30, 210, 160, 18, hwnd, 0, font);
+        let token_edit = create_child(
+            0,
+            "EDIT",
+            &token,
+            WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32,
+            194,
+            207,
+            274,
+            23,
+            hwnd,
+            0,
+            font,
+        );
+        let auto_chk = create_child(
+            0,
+            "BUTTON",
+            "Check for updates automatically on startup",
+            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX as u32,
+            30,
+            238,
+            420,
+            20,
+            hwnd,
+            0,
+            font,
+        );
+        SendMessageW(auto_chk, BM_SETCHECK, if auto_chk_val { BST_CHECKED } else { BST_UNCHECKED } as usize, 0);
+
+        let check_btn = create_child(0, "BUTTON", "Check Now", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON as u32, 16, 286, 98, 26, hwnd, IDC_UPD_CHECK, font);
+        let install_btn = create_child(0, "BUTTON", "Update && Restart", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 122, 286, 128, 26, hwnd, IDC_UPD_INSTALL, font);
+        windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(check_btn, 0);
+        windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(install_btn, 0);
+        create_child(0, "BUTTON", "Open Releases", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 290, 286, 108, 26, hwnd, IDC_UPD_OPEN_WEB, font);
+        create_child(0, "BUTTON", "Close", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 406, 286, 78, 26, hwnd, IDC_UPD_CLOSE, font);
+
+        APP.with(|c| {
+            if let Some(a) = c.borrow_mut().as_mut() {
+                a.updater_win = Some(UpdaterWinState {
+                    hwnd,
+                    status_lbl,
+                    details_lbl,
+                    pbar,
+                    repo_edit,
+                    token_edit,
+                    auto_chk,
+                    check_btn,
+                    install_btn,
+                    latest: None,
+                    busy: true,
+                });
+                a.spawn_update_check(false);
+            }
+        });
+        bring_window_to_front(hwnd);
+    }
+}
+
+unsafe extern "system" fn updater_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_CTLCOLORSTATIC => {
+            let hdc = wparam as HDC;
+            SetBkColor(hdc, rgb(240, 240, 240));
+            SetTextColor(hdc, rgb(20, 20, 20));
+            BG_BRUSH.with(|b| b.get() as LRESULT)
+        }
+        WM_COMMAND => {
+            match wparam & 0xFFFF {
+                IDC_UPD_CHECK => {
+                    let handles = APP.with(|c| {
+                        let opt = c.borrow();
+                        let uw = opt.as_ref()?.updater_win.as_ref()?;
+                        Some((uw.status_lbl, uw.details_lbl, uw.pbar, uw.repo_edit, uw.token_edit, uw.auto_chk, uw.check_btn, uw.install_btn))
+                    });
+                    if let Some((sl, dl, pb, re, te, ac, cb, ib)) = handles {
+                        let repo = get_window_text(re).trim().to_string();
+                        let tok = get_window_text(te).trim().to_string();
+                        let auto_chk = SendMessageW(ac, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
+                        set_window_text(sl, "Checking GitHub Releases for updates...");
+                        set_window_text(dl, "");
+                        SendMessageW(pb, PBM_SETPOS, 0, 0);
+                        windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(cb, 0);
+                        windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(ib, 0);
+                        APP.with(|c| {
+                            if let Some(a) = c.borrow_mut().as_mut() {
+                                if !repo.is_empty() {
+                                    a.settings.updater.repo = repo;
+                                }
+                                a.settings.updater.github_token = tok;
+                                a.settings.updater.auto_check_on_startup = auto_chk;
+                                a.sync_settings();
+                                if let Some(uw) = a.updater_win.as_mut() {
+                                    uw.busy = true;
+                                }
+                                a.spawn_update_check(false);
+                            }
+                        });
+                    }
+                }
+                IDC_UPD_INSTALL => {
+                    let handles = APP.with(|c| {
+                        let opt = c.borrow();
+                        let uw = opt.as_ref()?.updater_win.as_ref()?;
+                        let info = uw.latest.clone()?;
+                        Some((info, uw.status_lbl, uw.repo_edit, uw.token_edit, uw.auto_chk, uw.check_btn, uw.install_btn))
+                    });
+                    if let Some((info, sl, re, te, ac, cb, ib)) = handles {
+                        let repo = get_window_text(re).trim().to_string();
+                        let tok = get_window_text(te).trim().to_string();
+                        let auto_chk = SendMessageW(ac, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
+                        set_window_text(sl, "Starting update download...");
+                        windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(cb, 0);
+                        windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(ib, 0);
+                        APP.with(|c| {
+                            if let Some(a) = c.borrow_mut().as_mut() {
+                                if !repo.is_empty() {
+                                    a.settings.updater.repo = repo;
+                                }
+                                a.settings.updater.github_token = tok;
+                                a.settings.updater.auto_check_on_startup = auto_chk;
+                                a.sync_settings();
+                                if let Some(uw) = a.updater_win.as_mut() {
+                                    uw.busy = true;
+                                }
+                                a.spawn_update_download(info);
+                            }
+                        });
+                    }
+                }
+                IDC_UPD_OPEN_WEB => {
+                    let repo = APP.with(|c| {
+                        c.borrow()
+                            .as_ref()
+                            .map(|a| a.settings.updater.repo.clone())
+                            .unwrap_or_else(|| "Debjoymon/Velocity".to_string())
+                    });
+                    let _ = open::that(format!("https://github.com/{repo}/releases"));
+                }
+                IDC_UPD_CLOSE => {
+                    SendMessageW(hwnd, WM_CLOSE, 0, 0);
+                }
+                _ => {}
+            }
+            0
+        }
+        WM_CLOSE => {
+            let handles = APP.with(|c| {
+                let opt = c.borrow();
+                let uw = opt.as_ref()?.updater_win.as_ref()?;
+                Some((uw.repo_edit, uw.token_edit, uw.auto_chk))
+            });
+            if let Some((re, te, ac)) = handles {
+                let repo = get_window_text(re).trim().to_string();
+                let tok = get_window_text(te).trim().to_string();
+                let auto_chk = SendMessageW(ac, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
+                APP.with(|c| {
+                    if let Some(a) = c.borrow_mut().as_mut() {
+                        if !repo.is_empty() {
+                            a.settings.updater.repo = repo;
+                        }
+                        a.settings.updater.github_token = tok;
+                        a.settings.updater.auto_check_on_startup = auto_chk;
+                        a.updater_win = None;
+                        a.sync_settings();
+                    }
+                });
+            } else {
+                APP.with(|c| {
+                    if let Some(a) = c.borrow_mut().as_mut() {
+                        a.updater_win = None;
+                    }
+                });
+            }
             DestroyWindow(hwnd);
             0
         }

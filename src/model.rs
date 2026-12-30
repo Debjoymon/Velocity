@@ -286,6 +286,7 @@ impl Default for GeneralSettings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ConnectionSettings {
     pub default_max_conn: u32,
     pub exceptions: Vec<ServerException>,
@@ -293,6 +294,9 @@ pub struct ConnectionSettings {
     pub limit_mb: u64,
     pub limit_hours: u32,
     pub show_limit_warning: bool,
+    pub auto_retry_enabled: bool,
+    pub auto_retry_max_attempts: u32,
+    pub auto_retry_base_delay_secs: u32,
 }
 
 impl Default for ConnectionSettings {
@@ -304,6 +308,9 @@ impl Default for ConnectionSettings {
             limit_mb: 200,
             limit_hours: 5,
             show_limit_warning: true,
+            auto_retry_enabled: true,
+            auto_retry_max_attempts: 12,
+            auto_retry_base_delay_secs: 2,
         }
     }
 }
@@ -599,6 +606,24 @@ impl Default for GlobalSpeedLimiterSettings {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct UpdaterSettings {
+    pub repo: String,
+    pub github_token: String,
+    pub auto_check_on_startup: bool,
+}
+
+impl Default for UpdaterSettings {
+    fn default() -> Self {
+        Self {
+            repo: "Debjoymon/Velocity".to_string(),
+            github_token: String::new(),
+            auto_check_on_startup: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppSettings {
     pub general: GeneralSettings,
     pub connection: ConnectionSettings,
@@ -611,6 +636,7 @@ pub struct AppSettings {
     pub sounds: SoundsSettings,
     pub scheduler: SchedulerSettings,
     pub speed_limiter: GlobalSpeedLimiterSettings,
+    pub updater: UpdaterSettings,
     pub custom_categories: Vec<String>,
     pub quota_history: Vec<(i64, u64)>,
 }
@@ -629,6 +655,7 @@ impl Default for AppSettings {
             sounds: SoundsSettings::default(),
             scheduler: SchedulerSettings::default(),
             speed_limiter: GlobalSpeedLimiterSettings::default(),
+            updater: UpdaterSettings::default(),
             custom_categories: Vec::new(),
             quota_history: Vec::new(),
         }

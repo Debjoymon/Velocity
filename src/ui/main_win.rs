@@ -4,9 +4,10 @@ use crate::storage::{
 };
 use crate::ui::download_info_win::{open_download_info_window, update_download_info_probe};
 use crate::ui::extra_wins::{
-    handle_browser_refresh_capture, open_add_url_window, open_batch_links_window,
-    open_complete_window, open_extension_setup_window, open_properties_window,
-    open_refresh_address_window, open_scheduler_window, open_speed_limiter_window,
+    handle_browser_refresh_capture, handle_update_event, open_add_url_window,
+    open_batch_links_window, open_complete_window, open_extension_setup_window,
+    open_properties_window, open_refresh_address_window, open_scheduler_window,
+    open_speed_limiter_window, open_updater_window,
 };
 use crate::ui::options_win::open_options_window;
 use crate::ui::progress_win::{open_progress_window, refresh_progress_window};
@@ -144,6 +145,7 @@ const ID_DL_SL_SETTINGS: usize = 1035;
 pub const ID_VIEW_SEARCH: usize = 1036;
 const ID_HELP_ABOUT: usize = 1040;
 const ID_HELP_TELL_FRIEND: usize = 1041;
+const ID_HELP_CHECK_UPDATE: usize = 1042;
 const ID_REG_INFO: usize = 1050;
 const ID_TRAY_OPEN: usize = 1060;
 const ID_TRAY_EXIT: usize = 1061;
@@ -284,6 +286,12 @@ unsafe fn remove_tray_icon(hwnd: HWND) {
     nid.hWnd = hwnd;
     nid.uID = TRAY_ICON_ID;
     Shell_NotifyIconW(NIM_DELETE, &nid);
+}
+
+pub fn notify_update_available(hwnd: HWND, msg: &str) {
+    unsafe {
+        show_tray_balloon(hwnd, "Velocity Update Available", msg);
+    }
 }
 
 pub fn create_main_window(start_minimized: bool) -> HWND {
@@ -557,6 +565,14 @@ pub fn create_main_window(start_minimized: bool) -> HWND {
         });
         refresh_speed_limiter_ui();
 
+        APP.with(|c| {
+            if let Some(a) = c.borrow().as_ref() {
+                if a.settings.updater.auto_check_on_startup {
+                    a.spawn_update_check(true);
+                }
+            }
+        });
+
         if start_minimized {
             ShowWindow(hwnd, SW_HIDE);
         } else {
@@ -674,6 +690,7 @@ unsafe fn build_main_menu() -> windows_sys::Win32::UI::WindowsAndMessaging::HMEN
 
     let m_help = CreatePopupMenu();
     AppendMenuW(m_help, MF_STRING, ID_FILE_INSTALL_EXT, to_wide("Install Browser Extension...").as_ptr());
+    AppendMenuW(m_help, MF_STRING, ID_HELP_CHECK_UPDATE, to_wide("Check for updates...").as_ptr());
     AppendMenuW(m_help, MF_SEPARATOR, 0, null());
     AppendMenuW(m_help, MF_STRING, ID_HELP_ABOUT, to_wide("About Velocity...").as_ptr());
     AppendMenuW(m_help, MF_STRING, ID_HELP_TELL_FRIEND, to_wide("Tell a Friend...").as_ptr());
@@ -1454,10 +1471,19 @@ fn dispatch_command(hwnd: HWND, cmd_id: usize) {
                 });
                 refresh_main_list();
             }
+            ID_HELP_CHECK_UPDATE => {
+                open_updater_window(hwnd);
+            }
             ID_HELP_ABOUT => {
+                let about_txt = format!(
+                    "Velocity {} — Native Windows ClearType Edition\nBuild: {} ({})\n\n• Built in pure Rust + native Win32 ComCtl32 v6\n• 16-connection (up to 32) HTTP Range parallel engine\n• Dynamic midpoint chunk splitting & Auto-Retry\n• Live Speed Limiter, Search & Queue Scheduler\n• Browser capture bridge (127.0.0.1:17420)\n• In-App GitHub Auto-Updater (SHA-256 verified)\n• Native Windows ClearType & Bengali shaping",
+                    crate::updater::BUILD_VERSION,
+                    crate::updater::BUILD_SHA,
+                    crate::updater::BUILD_DATE,
+                );
                 MessageBoxW(
                     hwnd,
-                    to_wide("Velocity 1.0 — Native Windows ClearType Edition\n\n• Built in pure Rust + native Win32 ComCtl32 v6\n• 16-connection (up to 32) HTTP Range parallel engine\n• Dynamic midpoint chunk splitting (work-stealing)\n• Live Speed Limiter & Queue Scheduler\n• Browser capture bridge (127.0.0.1:17420)\n• Native Windows ClearType & Bengali shaping").as_ptr(),
+                    to_wide(&about_txt).as_ptr(),
                     to_wide("About Velocity").as_ptr(),
                     MB_OK | MB_ICONINFORMATION,
                 );
@@ -1686,6 +1712,16 @@ unsafe extern "system" fn main_wnd_proc(
                 app.poll_snapshots()
             });
 
+            let upd_events = APP.with(|cell| {
+                cell.borrow_mut()
+                    .as_mut()
+                    .map(|a| a.poll_update_events())
+                    .unwrap_or_default()
+            });
+            for ev in upd_events {
+                handle_update_event(hwnd, ev);
+            }
+
             for breq in batch_reqs {
                 open_batch_links_window(hwnd, breq);
             }
@@ -1848,6 +1884,7 @@ unsafe extern "system" fn main_wnd_proc(
                         ID_FILE_INSTALL_EXT,
                         to_wide("Install Browser Extension...").as_ptr(),
                     );
+                    AppendMenuW(menu, MF_STRING, ID_HELP_CHECK_UPDATE, to_wide("Check for updates...").as_ptr());
                     AppendMenuW(menu, MF_SEPARATOR, 0, null());
                     AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, to_wide("Exit").as_ptr());
                     SetForegroundWindow(hwnd);

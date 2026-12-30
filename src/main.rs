@@ -5,6 +5,7 @@ mod engine;
 mod model;
 mod storage;
 mod ui;
+mod updater;
 
 #[cfg(windows)]
 fn main() {

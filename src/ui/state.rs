@@ -249,6 +249,20 @@ pub struct SpeedLimiterWinState {
     pub kbps_edit: HWND,
 }
 
+pub struct UpdaterWinState {
+    pub hwnd: HWND,
+    pub status_lbl: HWND,
+    pub details_lbl: HWND,
+    pub pbar: HWND,
+    pub repo_edit: HWND,
+    pub token_edit: HWND,
+    pub auto_chk: HWND,
+    pub check_btn: HWND,
+    pub install_btn: HWND,
+    pub latest: Option<crate::updater::ReleaseCheckResult>,
+    pub busy: bool,
+}
+
 pub struct NativeApp {
     pub runtime: tokio::runtime::Handle,
     pub manager: DownloadManager,
@@ -259,6 +273,8 @@ pub struct NativeApp {
     pub batch_rx: mpsc::UnboundedReceiver<BatchCaptureRequest>,
     pub probe_tx: mpsc::UnboundedSender<(String, Result<ProbeResult, String>)>,
     pub probe_rx: mpsc::UnboundedReceiver<(String, Result<ProbeResult, String>)>,
+    pub update_tx: mpsc::UnboundedSender<crate::updater::UpdateEvent>,
+    pub update_rx: mpsc::UnboundedReceiver<crate::updater::UpdateEvent>,
 
     pub downloads: Vec<DownloadItem>,
     pub displayed_ids: Vec<Uuid>,
@@ -304,6 +320,7 @@ pub struct NativeApp {
     pub properties_win: Option<PropertiesWinState>,
     pub refresh_addr_win: Option<RefreshAddrWinState>,
     pub speed_limiter_win: Option<SpeedLimiterWinState>,
+    pub updater_win: Option<UpdaterWinState>,
     pub progress_wins: HashMap<Uuid, ProgressWinState>,
     pub complete_wins: HashMap<Uuid, HWND>,
 
@@ -335,6 +352,7 @@ impl NativeApp {
         let (capture_tx, capture_rx) = mpsc::unbounded_channel();
         let (batch_tx, batch_rx) = mpsc::unbounded_channel();
         let (probe_tx, probe_rx) = mpsc::unbounded_channel();
+        let (update_tx, update_rx) = mpsc::unbounded_channel();
 
         spawn_capture_bridge(
             runtime.clone(),
@@ -380,6 +398,8 @@ impl NativeApp {
             batch_rx,
             probe_tx,
             probe_rx,
+            update_tx,
+            update_rx,
             downloads,
             displayed_ids: Vec::new(),
             selected_id: None,
@@ -421,6 +441,7 @@ impl NativeApp {
             properties_win: None,
             refresh_addr_win: None,
             speed_limiter_win: None,
+            updater_win: None,
             progress_wins: HashMap::new(),
             complete_wins: HashMap::new(),
             last_save: Instant::now(),
@@ -466,6 +487,35 @@ impl NativeApp {
         self.runtime.spawn(async move {
             let res = probe_url(url.clone(), settings_clone, extra).await;
             let _ = tx.send((url, res));
+        });
+    }
+
+    pub fn poll_update_events(&mut self) -> Vec<crate::updater::UpdateEvent> {
+        let mut out = Vec::new();
+        while let Ok(ev) = self.update_rx.try_recv() {
+            out.push(ev);
+        }
+        out
+    }
+
+    pub fn spawn_update_check(&self, silent: bool) {
+        let tx = self.update_tx.clone();
+        let repo = self.settings.updater.repo.clone();
+        let token = self.settings.updater.github_token.clone();
+        let settings = self.settings.clone();
+        self.runtime.spawn(async move {
+            let result = crate::updater::check_github_update(repo, token, settings).await;
+            let _ = tx.send(crate::updater::UpdateEvent::CheckDone { silent, result });
+        });
+    }
+
+    pub fn spawn_update_download(&self, info: crate::updater::ReleaseCheckResult) {
+        let tx = self.update_tx.clone();
+        let token = self.settings.updater.github_token.clone();
+        let settings = self.settings.clone();
+        self.runtime.spawn(async move {
+            let res = crate::updater::download_and_stage_update(info, token, settings, tx.clone()).await;
+            let _ = tx.send(crate::updater::UpdateEvent::InstallReady(res));
         });
     }
 

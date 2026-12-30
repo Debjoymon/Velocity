@@ -616,6 +616,29 @@ pub fn steal_segment(segments: &mut Vec<SegmentProgress>) -> Option<usize> {
     Some(segments.len() - 1)
 }
 
+pub fn compute_retry_delay_secs(attempt: u32, base_secs: u32) -> u64 {
+    let base = base_secs.max(1) as u64;
+    let shift = attempt.saturating_sub(1).min(5);
+    base.saturating_mul(1u64 << shift).min(30)
+}
+
+pub fn is_retryable_status(status: StatusCode) -> bool {
+    let code = status.as_u16();
+    code == 408 || code == 429 || (500..=599).contains(&code)
+}
+
+async fn sleep_with_cancel(secs: u64, control_rx: &watch::Receiver<ControlSignal>) -> bool {
+    let end = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < end {
+        if *control_rx.borrow() != ControlSignal::Run {
+            return false;
+        }
+        let rem = end.saturating_duration_since(Instant::now());
+        tokio::time::sleep(rem.min(Duration::from_millis(200))).await;
+    }
+    *control_rx.borrow() == ControlSignal::Run
+}
+
 #[derive(Clone)]
 struct SharedThrottle {
     limit_kbps: Arc<AtomicU64>,
@@ -759,15 +782,21 @@ async fn run_download_job(
         && matches!(total_size, Some(sz) if sz >= MIN_SPLIT_SIZE)
         && max_conn > 1;
 
-    // Prepare quota checking
+    // Prepare quota & auto-retry settings
     let quota_enabled = settings.connection.download_limits_enabled;
     let quota_limit_bytes = settings.connection.limit_mb.saturating_mul(1024 * 1024);
     let initial_quota_used = settings.quota_used_bytes(Local::now().timestamp());
     let session_bytes = Arc::new(AtomicU64::new(0));
     let throttle = SharedThrottle::new(speed_limit_kbps);
+    let max_retries = if settings.connection.auto_retry_enabled {
+        settings.connection.auto_retry_max_attempts.max(1)
+    } else {
+        0
+    };
+    let retry_base = settings.connection.auto_retry_base_delay_secs.max(1);
 
     if !use_parallel {
-        // Single-connection streaming download (works for unknown size / non-resumable servers)
+        // Single-connection streaming download with auto-retry & Range resume on reconnect
         {
             let mut snap = snapshot.lock().unwrap();
             snap.status = DownloadStatus::Downloading;
@@ -785,42 +814,17 @@ async fn run_download_job(
         let file = OpenOptions::new()
             .create(true)
             .write(true)
-            .truncate(true)
             .open(&part_path)
             .map_err(|e| format!("Cannot open file: {e}"))?;
         let file = Arc::new(file);
 
-        let resp = client
-            .get(&target_url)
-            .headers(headers)
-            .send()
-            .await
-            .map_err(|e| format!("Connection failed: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("HTTP {}", resp.status().as_u16()));
-        }
-        if total_size.is_none() {
-            total_size = resp.content_length();
-            let mut snap = snapshot.lock().unwrap();
-            snap.total_size = total_size;
-            if let (Some(sz), Some(seg)) = (total_size, snap.segments.first_mut()) {
-                seg.end = sz.saturating_sub(1);
-            }
-        }
-        {
-            let mut snap = snapshot.lock().unwrap();
-            if let Some(seg) = snap.segments.first_mut() {
-                seg.info = "Receiving data...".to_string();
-            }
-        }
-
-        let mut stream = resp.bytes_stream();
         let mut downloaded: u64 = 0;
         let mut samples: VecDeque<(Instant, u64)> = VecDeque::new();
         let mut last_tick = Instant::now();
         let mut last_quota_flush: u64 = 0;
+        let mut attempt: u32 = 0;
 
-        loop {
+        'retry: loop {
             let sig = *control_rx.borrow();
             if sig == ControlSignal::Pause {
                 let mut snap = snapshot.lock().unwrap();
@@ -841,65 +845,219 @@ async fn run_download_job(
                 return Ok(());
             }
 
-            if quota_enabled
-                && initial_quota_used + session_bytes.load(Ordering::Relaxed) >= quota_limit_bytes
-            {
-                let mut snap = snapshot.lock().unwrap();
-                snap.status = DownloadStatus::Paused;
-                snap.transfer_rate_bps = 0.0;
-                if let Some(seg) = snap.segments.first_mut() {
-                    seg.info = "Download limit reached".to_string();
-                }
-                return Ok(());
+            if downloaded == 0 {
+                let _ = file.set_len(0);
             }
 
-            match stream.next().await {
-                Some(Ok(chunk)) => {
-                    let len = chunk.len() as u64;
-                    write_at_offset(&file, downloaded, &chunk)
-                        .map_err(|e| format!("Disk write error: {e}"))?;
-                    downloaded += len;
-                    session_bytes.fetch_add(len, Ordering::Relaxed);
-                    throttle.consume(len).await;
-                    global_throttle.consume(len).await;
+            let mut req_headers = headers.clone();
+            if downloaded > 0 && resume_capable {
+                let range_val = format!("bytes={downloaded}-");
+                if let Ok(v) = HeaderValue::from_str(&range_val) {
+                    req_headers.insert(RANGE, v);
+                }
+            }
 
-                    let now = Instant::now();
-                    if now.duration_since(last_tick) >= Duration::from_millis(100) {
-                        samples.push_back((now, downloaded));
-                        while let Some((t, _)) = samples.front() {
-                            if now.duration_since(*t) > Duration::from_secs(2) {
-                                samples.pop_front();
-                            } else {
-                                break;
-                            }
-                        }
-                        let rate = compute_rate(&samples);
-                        let eta = total_size.and_then(|sz| {
-                            if rate > 1.0 && sz > downloaded {
-                                Some(((sz - downloaded) as f64 / rate) as u64)
-                            } else {
-                                None
-                            }
-                        });
-                        let total_sess = session_bytes.load(Ordering::Relaxed);
-                        let q_delta = total_sess.saturating_sub(last_quota_flush);
-                        last_quota_flush = total_sess;
-
+            let resp = match client.get(&target_url).headers(req_headers).send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    attempt += 1;
+                    if attempt > max_retries {
+                        return Err(format!("Connection failed: {e}"));
+                    }
+                    let delay = compute_retry_delay_secs(attempt, retry_base);
+                    {
                         let mut snap = snapshot.lock().unwrap();
-                        snap.downloaded = downloaded;
-                        snap.transfer_rate_bps = rate;
-                        snap.eta_secs = eta;
-                        snap.quota_delta_bytes += q_delta;
+                        snap.transfer_rate_bps = 0.0;
+                        snap.eta_secs = None;
                         if let Some(seg) = snap.segments.first_mut() {
-                            seg.downloaded = downloaded;
-                            seg.info = "Receiving data...".to_string();
+                            seg.info = format!("Network lost — retrying in {delay}s ({attempt}/{max_retries})...");
                         }
-                        last_tick = now;
+                    }
+                    if !sleep_with_cancel(delay, &control_rx).await {
+                        continue 'retry;
+                    }
+                    continue 'retry;
+                }
+            };
+
+            let status = resp.status();
+            if status != StatusCode::PARTIAL_CONTENT && !status.is_success() {
+                if !is_retryable_status(status) {
+                    return Err(format!("HTTP {}", status.as_u16()));
+                }
+                attempt += 1;
+                if attempt > max_retries {
+                    return Err(format!("HTTP {}", status.as_u16()));
+                }
+                let delay = compute_retry_delay_secs(attempt, retry_base);
+                {
+                    let mut snap = snapshot.lock().unwrap();
+                    snap.transfer_rate_bps = 0.0;
+                    snap.eta_secs = None;
+                    if let Some(seg) = snap.segments.first_mut() {
+                        seg.info = format!("Network lost — retrying in {delay}s ({attempt}/{max_retries})...");
                     }
                 }
-                Some(Err(e)) => return Err(format!("Stream error: {e}")),
-                None => break,
+                if !sleep_with_cancel(delay, &control_rx).await {
+                    continue 'retry;
+                }
+                continue 'retry;
             }
+
+            if downloaded > 0 && status == StatusCode::OK {
+                downloaded = 0;
+                let _ = file.set_len(0);
+            }
+
+            if total_size.is_none() {
+                total_size = resp.content_length().map(|cl| downloaded + cl);
+                let mut snap = snapshot.lock().unwrap();
+                snap.total_size = total_size;
+                if let (Some(sz), Some(seg)) = (total_size, snap.segments.first_mut()) {
+                    seg.end = sz.saturating_sub(1);
+                }
+            }
+            {
+                let mut snap = snapshot.lock().unwrap();
+                if let Some(seg) = snap.segments.first_mut() {
+                    seg.info = "Receiving data...".to_string();
+                }
+            }
+
+            let mut stream = resp.bytes_stream();
+            let mut stream_err: Option<String> = None;
+
+            loop {
+                let sig = *control_rx.borrow();
+                if sig == ControlSignal::Pause {
+                    let mut snap = snapshot.lock().unwrap();
+                    snap.status = DownloadStatus::Paused;
+                    snap.transfer_rate_bps = 0.0;
+                    snap.eta_secs = None;
+                    if let Some(seg) = snap.segments.first_mut() {
+                        seg.info = "Paused".to_string();
+                    }
+                    return Ok(());
+                }
+                if sig == ControlSignal::Cancel {
+                    drop(file);
+                    let _ = std::fs::remove_file(&part_path);
+                    let mut snap = snapshot.lock().unwrap();
+                    snap.status = DownloadStatus::Paused;
+                    snap.transfer_rate_bps = 0.0;
+                    return Ok(());
+                }
+
+                if quota_enabled
+                    && initial_quota_used + session_bytes.load(Ordering::Relaxed) >= quota_limit_bytes
+                {
+                    let mut snap = snapshot.lock().unwrap();
+                    snap.status = DownloadStatus::Paused;
+                    snap.transfer_rate_bps = 0.0;
+                    if let Some(seg) = snap.segments.first_mut() {
+                        seg.info = "Download limit reached".to_string();
+                    }
+                    return Ok(());
+                }
+
+                match stream.next().await {
+                    Some(Ok(chunk)) => {
+                        let len = chunk.len() as u64;
+                        if len > 0 {
+                            attempt = 0;
+                        }
+                        write_at_offset(&file, downloaded, &chunk)
+                            .map_err(|e| format!("Disk write error: {e}"))?;
+                        downloaded += len;
+                        session_bytes.fetch_add(len, Ordering::Relaxed);
+                        throttle.consume(len).await;
+                        global_throttle.consume(len).await;
+
+                        let now = Instant::now();
+                        if now.duration_since(last_tick) >= Duration::from_millis(100) {
+                            samples.push_back((now, downloaded));
+                            while let Some((t, _)) = samples.front() {
+                                if now.duration_since(*t) > Duration::from_secs(2) {
+                                    samples.pop_front();
+                                } else {
+                                    break;
+                                }
+                            }
+                            let rate = compute_rate(&samples);
+                            let eta = total_size.and_then(|sz| {
+                                if rate > 1.0 && sz > downloaded {
+                                    Some(((sz - downloaded) as f64 / rate) as u64)
+                                } else {
+                                    None
+                                }
+                            });
+                            let total_sess = session_bytes.load(Ordering::Relaxed);
+                            let q_delta = total_sess.saturating_sub(last_quota_flush);
+                            last_quota_flush = total_sess;
+
+                            let mut snap = snapshot.lock().unwrap();
+                            snap.downloaded = downloaded;
+                            snap.transfer_rate_bps = rate;
+                            snap.eta_secs = eta;
+                            snap.quota_delta_bytes += q_delta;
+                            if let Some(seg) = snap.segments.first_mut() {
+                                seg.downloaded = downloaded;
+                                seg.info = "Receiving data...".to_string();
+                            }
+                            last_tick = now;
+                        }
+                    }
+                    Some(Err(e)) => {
+                        stream_err = Some(format!("Stream error: {e}"));
+                        break;
+                    }
+                    None => break,
+                }
+            }
+
+            if let Some(err_msg) = stream_err {
+                attempt += 1;
+                if attempt > max_retries {
+                    return Err(err_msg);
+                }
+                let delay = compute_retry_delay_secs(attempt, retry_base);
+                {
+                    let mut snap = snapshot.lock().unwrap();
+                    snap.transfer_rate_bps = 0.0;
+                    snap.eta_secs = None;
+                    if let Some(seg) = snap.segments.first_mut() {
+                        seg.info = format!("Network lost — retrying in {delay}s ({attempt}/{max_retries})...");
+                    }
+                }
+                if !sleep_with_cancel(delay, &control_rx).await {
+                    continue 'retry;
+                }
+                continue 'retry;
+            }
+
+            if let Some(sz) = total_size {
+                if downloaded < sz {
+                    attempt += 1;
+                    if attempt > max_retries {
+                        return Err("Connection closed early".to_string());
+                    }
+                    let delay = compute_retry_delay_secs(attempt, retry_base);
+                    {
+                        let mut snap = snapshot.lock().unwrap();
+                        snap.transfer_rate_bps = 0.0;
+                        snap.eta_secs = None;
+                        if let Some(seg) = snap.segments.first_mut() {
+                            seg.info = format!("Network lost — retrying in {delay}s ({attempt}/{max_retries})...");
+                        }
+                    }
+                    if !sleep_with_cancel(delay, &control_rx).await {
+                        continue 'retry;
+                    }
+                    continue 'retry;
+                }
+            }
+
+            break 'retry;
         }
 
         let _ = file.sync_data();
@@ -1040,6 +1198,8 @@ async fn run_download_job(
                     quota_enabled,
                     quota_limit_bytes,
                     initial_quota_used,
+                    max_retries,
+                    retry_base,
                 )
                 .await;
 
@@ -1206,6 +1366,8 @@ async fn download_segment(
     quota_enabled: bool,
     quota_limit_bytes: u64,
     initial_quota_used: u64,
+    max_retries: u32,
+    retry_base: u32,
 ) -> Result<(), String> {
     let mut attempt = 0u32;
 
@@ -1249,21 +1411,42 @@ async fn download_segment(
             Ok(r) => r,
             Err(e) => {
                 attempt += 1;
-                if attempt > 5 {
+                if attempt > max_retries {
                     return Err(format!("Network error: {e}"));
                 }
-                tokio::time::sleep(Duration::from_millis(400 * attempt as u64)).await;
+                let delay = compute_retry_delay_secs(attempt, retry_base);
+                {
+                    let mut segs = segs_shared.lock().unwrap();
+                    if let Some(s) = segs.get_mut(idx) {
+                        s.info = format!("Network lost — retrying in {delay}s ({attempt}/{max_retries})...");
+                    }
+                }
+                if !sleep_with_cancel(delay, control_rx).await {
+                    return Ok(());
+                }
                 continue;
             }
         };
 
         let status = resp.status();
         if status != StatusCode::PARTIAL_CONTENT && !status.is_success() {
-            attempt += 1;
-            if attempt > 5 {
+            if !is_retryable_status(status) {
                 return Err(format!("HTTP {}", status.as_u16()));
             }
-            tokio::time::sleep(Duration::from_millis(500 * attempt as u64)).await;
+            attempt += 1;
+            if attempt > max_retries {
+                return Err(format!("HTTP {}", status.as_u16()));
+            }
+            let delay = compute_retry_delay_secs(attempt, retry_base);
+            {
+                let mut segs = segs_shared.lock().unwrap();
+                if let Some(s) = segs.get_mut(idx) {
+                    s.info = format!("Network lost — retrying in {delay}s ({attempt}/{max_retries})...");
+                }
+            }
+            if !sleep_with_cancel(delay, control_rx).await {
+                return Ok(());
+            }
             continue;
         }
 
@@ -1311,6 +1494,9 @@ async fn download_segment(
                         &chunk[..]
                     };
                     let take_len = slice.len() as u64;
+                    if take_len > 0 {
+                        attempt = 0;
+                    }
                     write_at_offset(file, cursor, slice)
                         .map_err(|e| format!("Disk write error: {e}"))?;
                     cursor += take_len;
@@ -1357,10 +1543,19 @@ async fn download_segment(
         }
 
         attempt += 1;
-        if attempt > 5 {
+        if attempt > max_retries {
             return Err(transient_err.unwrap_or_else(|| "Connection closed early".to_string()));
         }
-        tokio::time::sleep(Duration::from_millis(400 * attempt as u64)).await;
+        let delay = compute_retry_delay_secs(attempt, retry_base);
+        {
+            let mut segs = segs_shared.lock().unwrap();
+            if let Some(s) = segs.get_mut(idx) {
+                s.info = format!("Network lost — retrying in {delay}s ({attempt}/{max_retries})...");
+            }
+        }
+        if !sleep_with_cancel(delay, control_rx).await {
+            return Ok(());
+        }
     }
 }
 
@@ -1533,6 +1728,41 @@ mod tests {
         throttle.consume(15 * 1024).await;
         assert!(t1.elapsed() >= Duration::from_millis(200));
     }
+
+    #[test]
+    fn test_retry_backoff_and_status_classification() {
+        assert_eq!(compute_retry_delay_secs(1, 2), 2);
+        assert_eq!(compute_retry_delay_secs(2, 2), 4);
+        assert_eq!(compute_retry_delay_secs(3, 2), 8);
+        assert_eq!(compute_retry_delay_secs(4, 2), 16);
+        assert_eq!(compute_retry_delay_secs(5, 2), 30);
+        assert_eq!(compute_retry_delay_secs(10, 2), 30);
+
+        assert!(is_retryable_status(StatusCode::REQUEST_TIMEOUT));
+        assert!(is_retryable_status(StatusCode::TOO_MANY_REQUESTS));
+        assert!(is_retryable_status(StatusCode::INTERNAL_SERVER_ERROR));
+        assert!(is_retryable_status(StatusCode::BAD_GATEWAY));
+        assert!(is_retryable_status(StatusCode::SERVICE_UNAVAILABLE));
+        assert!(!is_retryable_status(StatusCode::UNAUTHORIZED));
+        assert!(!is_retryable_status(StatusCode::FORBIDDEN));
+        assert!(!is_retryable_status(StatusCode::NOT_FOUND));
+        assert!(!is_retryable_status(StatusCode::GONE));
+    }
+
+    #[tokio::test]
+    async fn test_sleep_with_cancel_aborts_immediately() {
+        let (tx, rx) = watch::channel(ControlSignal::Run);
+        let h = tokio::spawn(async move {
+            let t0 = Instant::now();
+            let ok = sleep_with_cancel(10, &rx).await;
+            (ok, t0.elapsed())
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let _ = tx.send(ControlSignal::Pause);
+        let (ok, elapsed) = h.await.unwrap();
+        assert!(!ok);
+        assert!(elapsed < Duration::from_secs(2));
+    }
 }
 
 fn parse_yt_progress_line(line: &str) -> Option<(u64, Option<u64>, f64, Option<u64>)> {
@@ -1635,6 +1865,15 @@ async fn run_ytdlp_download_job(
 
     if !item.yt_audio_only && ffmpeg_dir.is_some() {
         cmd.arg("--merge-output-format").arg("mp4");
+    }
+    if settings.connection.auto_retry_enabled {
+        let r = settings.connection.auto_retry_max_attempts.max(1).to_string();
+        cmd.arg("--retries")
+            .arg(&r)
+            .arg("--fragment-retries")
+            .arg(&r)
+            .arg("--retry-sleep")
+            .arg("exp=2:30");
     }
     let item_limit = if item.speed_limit.enabled && item.speed_limit.max_kb_per_sec > 0 {
         Some(item.speed_limit.max_kb_per_sec)
