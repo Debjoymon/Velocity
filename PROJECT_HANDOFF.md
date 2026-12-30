@@ -4,9 +4,9 @@ Compact status snapshot for resuming work in a new chat with minimal tokens. Kee
 
 ## 1. Current Status
 - **Repository:** `https://github.com/Debjoymon/Velocity` (Public, branch `main`)
-- **Latest Code Commit:** `907fd04` (Actions run `52707553476`, all unit tests + build passed)
+- **Latest Code Commit:** `b48f529` (Actions run `52710960751`, all unit tests + build passed)
 - **Release:** `https://github.com/Debjoymon/Velocity/releases/tag/v1.0.0` (`Velocity.exe` + `Velocity-Windows-x64.zip`)
-- **Latest Binary:** `dist/Velocity.exe` (`6,143,488` bytes, SHA-256 prefix `c8d9edf377b7`)
+- **Latest Binary:** `dist/Velocity.exe` (`6,171,136` bytes, SHA-256 prefix `f82739a3d69f`)
 - **Browser Extension:** MV3 **`v1.2.4`** (`browser-extension/`, 10 files), auto-extracted on launch to `%APPDATA%\Velocity\Velocity\config\browser-extension\`
 - **Config & Tools:** `%APPDATA%\Velocity\Velocity\config\{settings.json, downloads.json, bin\{yt-dlp.exe, ffmpeg.exe}}`
 
