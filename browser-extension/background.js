@@ -525,7 +525,10 @@ chrome.webRequest.onHeadersReceived.addListener(
 
     const minBytes = Math.max(0, (cachedConfig.panel_min_kb || 100) * 1024);
     const isStream = STREAM_EXT_RE.test(details.url) || ctLower.includes("mpegurl") || ctLower.includes("dash+xml");
-    if (!isStream && contentLength > 0 && contentLength < minBytes) {
+    if (isStream) {
+      return;
+    }
+    if (contentLength > 0 && contentLength < minBytes) {
       return;
     }
 

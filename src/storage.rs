@@ -31,12 +31,11 @@ pub fn sync_embedded_extension() -> Result<PathBuf, String> {
     let icons_dir = dir.join("icons");
     std::fs::create_dir_all(&icons_dir).map_err(|e| e.to_string())?;
 
-    let text_files: [(&str, &str); 7] = [
+    let text_files: [(&str, &str); 6] = [
         ("manifest.json", include_str!("../browser-extension/manifest.json")),
         ("background.js", include_str!("../browser-extension/background.js")),
         ("content.js", include_str!("../browser-extension/content.js")),
         ("content.css", include_str!("../browser-extension/content.css")),
-        ("yt_probe.js", include_str!("../browser-extension/yt_probe.js")),
         ("popup.html", include_str!("../browser-extension/popup.html")),
         ("popup.js", include_str!("../browser-extension/popup.js")),
     ];
@@ -756,95 +755,13 @@ pub fn find_ffmpeg() -> Option<PathBuf> {
 }
 
 pub async fn ensure_yt_dlp(client: &reqwest::Client) -> Result<PathBuf, String> {
-    if let Some(p) = find_yt_dlp() {
-        return Ok(p);
-    }
-    let dir = bin_dir();
-    let dest = dir.join("yt-dlp.exe");
-    let tmp = dir.join("yt-dlp.exe.tmp");
-    let url = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
-
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to download yt-dlp: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("Failed to download yt-dlp: HTTP {}", resp.status()));
-    }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("Failed reading yt-dlp download: {e}"))?;
-    tokio::fs::write(&tmp, &bytes)
-        .await
-        .map_err(|e| format!("Failed saving yt-dlp: {e}"))?;
-    tokio::fs::rename(&tmp, &dest)
-        .await
-        .map_err(|e| format!("Failed finalizing yt-dlp: {e}"))?;
-    Ok(dest)
+    let _ = client;
+    Err("External media tools are disabled in the Microsoft Store edition.".to_string())
 }
 
 pub async fn ensure_ffmpeg(client: &reqwest::Client) -> Result<PathBuf, String> {
-    if let Some(p) = find_ffmpeg() {
-        return Ok(p);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-        let dir = bin_dir();
-        let dest = dir.join("ffmpeg.exe");
-        let zip_path = dir.join("ffmpeg_tmp.zip");
-        let ext_dir = dir.join("ffmpeg_extract");
-        let url = "https://github.com/yt-dlp/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip";
-
-        let resp = client
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| format!("Failed to download ffmpeg: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("Failed to download ffmpeg: HTTP {}", resp.status()));
-        }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("Failed reading ffmpeg archive: {e}"))?;
-        tokio::fs::write(&zip_path, &bytes)
-            .await
-            .map_err(|e| format!("Failed saving ffmpeg archive: {e}"))?;
-
-        let _ = std::fs::remove_dir_all(&ext_dir);
-        let ps_cmd = format!(
-            "Expand-Archive -Path '{}' -DestinationPath '{}' -Force; $ff = Get-ChildItem -Path '{}' -Recurse -Filter 'ffmpeg.exe' | Select-Object -First 1; if ($ff) {{ Copy-Item -Path $ff.FullName -Destination '{}' -Force }}",
-            zip_path.to_string_lossy().replace('\'', "''"),
-            ext_dir.to_string_lossy().replace('\'', "''"),
-            ext_dir.to_string_lossy().replace('\'', "''"),
-            dest.to_string_lossy().replace('\'', "''"),
-        );
-
-        let status = tokio::process::Command::new("powershell")
-            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_cmd])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status()
-            .await
-            .map_err(|e| format!("Failed extracting ffmpeg: {e}"))?;
-
-        let _ = std::fs::remove_file(&zip_path);
-        let _ = std::fs::remove_dir_all(&ext_dir);
-
-        if status.success() && dest.is_file() {
-            return Ok(dest);
-        }
-        return Err("Could not extract ffmpeg.exe".to_string());
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = client;
-        Err("Auto ffmpeg install only supported on Windows".to_string())
-    }
+    let _ = client;
+    Err("External media tools are disabled in the Microsoft Store edition.".to_string())
 }
 
 #[cfg(test)]
@@ -859,7 +776,6 @@ mod tests {
         assert!(dir.join("background.js").exists());
         assert!(dir.join("content.js").exists());
         assert!(dir.join("content.css").exists());
-        assert!(dir.join("yt_probe.js").exists());
         assert!(dir.join("popup.html").exists());
         assert!(dir.join("popup.js").exists());
         assert!(dir.join("icons").join("icon16.png").metadata().unwrap().len() > 0);

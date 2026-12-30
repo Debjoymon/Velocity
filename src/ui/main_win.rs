@@ -566,14 +566,6 @@ pub fn create_main_window(start_minimized: bool) -> HWND {
         });
         refresh_speed_limiter_ui();
 
-        APP.with(|c| {
-            if let Some(a) = c.borrow().as_ref() {
-                if a.settings.updater.auto_check_on_startup {
-                    a.spawn_update_check(true);
-                }
-            }
-        });
-
         if start_minimized {
             ShowWindow(hwnd, SW_HIDE);
         } else {
@@ -1477,11 +1469,16 @@ fn dispatch_command(hwnd: HWND, cmd_id: usize) {
                 refresh_main_list();
             }
             ID_HELP_CHECK_UPDATE => {
-                open_updater_window(hwnd);
+                MessageBoxW(
+                    hwnd,
+                    to_wide("Updates for Velocity (Microsoft Store Edition) are managed automatically by Microsoft Store.").as_ptr(),
+                    to_wide("Velocity Updates").as_ptr(),
+                    MB_OK | MB_ICONINFORMATION,
+                );
             }
             ID_HELP_ABOUT => {
                 let about_txt = format!(
-                    "Velocity {} — Native Windows ClearType Edition\nBuild: {} ({})\n\n• Built in pure Rust + native Win32 ComCtl32 v6\n• 16-connection (up to 32) HTTP Range parallel engine\n• Dynamic midpoint chunk splitting & Auto-Retry\n• Live Speed Limiter, Search & Queue Scheduler\n• Browser capture bridge (127.0.0.1:17420)\n• In-App GitHub Auto-Updater (SHA-256 verified)\n• Native Windows ClearType & Bengali shaping",
+                    "Velocity {} — Microsoft Store Edition\nBuild: {} ({})\n\n• Built in pure Rust + native Win32 ComCtl32 v6\n• 16-connection (up to 32) HTTP Range parallel engine\n• Dynamic midpoint chunk splitting & Auto-Retry\n• Live Speed Limiter, Search & Queue Scheduler\n• Browser capture bridge (127.0.0.1:17420)\n• Updates managed automatically by Microsoft Store\n• Native Windows ClearType & Bengali shaping",
                     crate::updater::BUILD_VERSION,
                     crate::updater::BUILD_SHA,
                     crate::updater::BUILD_DATE,

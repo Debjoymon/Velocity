@@ -277,7 +277,7 @@ pub struct GeneralSettings {
 impl Default for GeneralSettings {
     fn default() -> Self {
         Self {
-            launch_on_startup: true,
+            launch_on_startup: false,
             auto_clipboard_download: false,
             browser_integration_enabled: true,
             bridge_port: 17420,

@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Velocity Integration Module",
   "version": "1.2.4",
-  "description": "Catch browser downloads with cookies, add right-click Velocity menus, and show an IDM-style floating video bar for YouTube, Facebook, Instagram, TikTok, and X.",
+  "description": "Catch HTTP/HTTPS file downloads with cookies and add right-click Velocity menus (Microsoft Store Edition).",
   "icons": {
     "16": "icons/icon16.png",
     "48": "icons/icon48.png",
@@ -30,12 +30,6 @@
       "css": ["content.css"],
       "run_at": "document_idle",
       "all_frames": true
-    },
-    {
-      "matches": ["*://*.youtube.com/*"],
-      "js": ["yt_probe.js"],
-      "run_at": "document_idle",
-      "world": "MAIN"
     }
   ],
   "action": {
