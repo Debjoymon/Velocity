@@ -105,10 +105,6 @@ pub fn open_download_info_window(
     cookies: Option<String>,
     auth_user: Option<String>,
     auth_pass: Option<String>,
-    yt_watch_url: Option<String>,
-    yt_height: Option<u32>,
-    yt_audio_only: bool,
-    yt_itag: Option<u32>,
     suggested_size: Option<u64>,
 ) {
     // Close any previous info dialog cleanly
@@ -137,9 +133,6 @@ pub fn open_download_info_window(
         };
         RegisterClassExW(&wc);
 
-        let is_yt = yt_watch_url.is_some();
-        let platform =
-            crate::engine::detect_media_platform(yt_watch_url.as_deref().unwrap_or(&url));
         let (font, icon_sm, file_name, category, cats, dir, save_as, rem_checked, ficon48) =
             APP.with(|c| {
                 let opt = c.borrow();
@@ -148,15 +141,7 @@ pub fn open_download_info_window(
                     .as_deref()
                     .and_then(sanitize_filename_basename)
                     .unwrap_or_else(|| crate::engine::extract_filename(None, &url));
-                let cat = if is_yt {
-                    if yt_audio_only {
-                        "Music".to_string()
-                    } else {
-                        "Video".to_string()
-                    }
-                } else {
-                    detect_category(&fname, &a.settings)
-                };
+                let cat = detect_category(&fname, &a.settings);
                 let d = a.settings.dir_for_category(&cat);
                 let sa = d.join(&fname).to_string_lossy().to_string();
                 let rem = *a.settings.save_to.remember_category_paths.get(&cat).unwrap_or(&true);
@@ -231,12 +216,6 @@ pub fn open_download_info_window(
         SendMessageW(icon_ctrl, STM_SETICON, ficon48 as usize, 0);
         let init_size_txt = if let Some(sz) = suggested_size.filter(|&s| s > 0) {
             format_size(sz)
-        } else if is_yt {
-            if yt_audio_only {
-                format!("{platform} Audio")
-            } else {
-                format!("{platform} Video")
-            }
         } else {
             "Fetching...".to_string()
         };
@@ -263,28 +242,11 @@ pub fn open_download_info_window(
             font,
         );
 
-        if is_yt {
-            let res_txt = if yt_audio_only {
-                "Audio Only (M4A/WebM)".to_string()
-            } else if let Some(h) = yt_height {
-                format!("{h}p MP4")
-            } else {
-                "Auto Best Quality".to_string()
-            };
-            let ptxt = format!(
-                "Source: {platform}\r\nResolution: {res_txt}\r\nURL: {}\r\nNote: Uses built-in yt-dlp + FFmpeg engine for HD audio/video merge.",
-                yt_watch_url.as_deref().unwrap_or(&url)
-            );
-            set_window_text(preview_box, &ptxt);
-        }
-
         let url_c = url.clone();
         APP.with(|c| {
             let mut opt = c.borrow_mut();
             let a = opt.as_mut().unwrap();
-            if !is_yt {
-                a.spawn_probe(url_c, referer.clone(), user_agent.clone(), cookies.clone(), auth_user.clone(), auth_pass.clone());
-            }
+            a.spawn_probe(url_c, referer.clone(), user_agent.clone(), cookies.clone(), auth_user.clone(), auth_pass.clone());
             a.download_info = Some(DownloadInfoState {
                 hwnd,
                 url_edit,
@@ -302,9 +264,9 @@ pub fn open_download_info_window(
                 file_name,
                 category,
                 content_length: suggested_size.filter(|&s| s > 0),
-                resume_capable: !is_yt,
+                resume_capable: true,
                 headers_preview: Vec::new(),
-                probing: !is_yt,
+                probing: true,
                 probe_error: None,
                 show_preview: false,
                 referer,
@@ -312,10 +274,6 @@ pub fn open_download_info_window(
                 cookies,
                 auth_user,
                 auth_pass,
-                yt_watch_url,
-                yt_height,
-                yt_audio_only,
-                yt_itag,
                 user_edited_path: false,
                 user_edited_cat: false,
             });
@@ -691,10 +649,6 @@ unsafe extern "system" fn download_info_proc(
                         di.cookies,
                         di.auth_user,
                         di.auth_pass,
-                        di.yt_watch_url,
-                        di.yt_height,
-                        di.yt_audio_only,
-                        di.yt_itag,
                         start_now,
                     );
                     Some(item.id)

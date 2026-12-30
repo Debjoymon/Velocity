@@ -225,7 +225,7 @@ unsafe extern "system" fn add_url_proc(
                         a.main_hwnd
                     });
                     DestroyWindow(hwnd);
-                    open_download_info_window(main_hwnd, url, None, None, None, None, auth_u, auth_p, None, None, false, None, None);
+                    open_download_info_window(main_hwnd, url, None, None, None, None, auth_u, auth_p, None);
                 }
             } else if id == IDC_AU_CANCEL {
                 SendMessageW(hwnd, WM_CLOSE, 0, 0);
@@ -1080,10 +1080,6 @@ unsafe extern "system" fn batch_proc(
                                 bw.req.user_agent.clone(),
                                 bw.req.cookies.clone(),
                                 None,
-                                None,
-                                None,
-                                None,
-                                false,
                                 None,
                                 start_now && first_id.is_none(),
                             );

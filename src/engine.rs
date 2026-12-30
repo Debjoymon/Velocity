@@ -806,61 +806,6 @@ pub fn validate_segment_response(
     Err((is_retryable_status(status), format!("HTTP {}", status.as_u16())))
 }
 
-pub fn build_ytdlp_proxy_url(settings: &AppSettings) -> Option<String> {
-    use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
-
-    let p = &settings.proxy;
-    match p.mode {
-        ProxyMode::Manual => {
-            let (scheme, host, port) = if p.use_socks && !p.socks_host.trim().is_empty() {
-                let sch = if p.socks_v5 { "socks5" } else { "socks4" };
-                let pt = if p.socks_port.trim().is_empty() {
-                    "1080"
-                } else {
-                    p.socks_port.trim()
-                };
-                (sch, p.socks_host.trim(), pt)
-            } else if !p.host.trim().is_empty() {
-                let pt = if p.port.trim().is_empty() {
-                    "8080"
-                } else {
-                    p.port.trim()
-                };
-                ("http", p.host.trim(), pt)
-            } else {
-                return None;
-            };
-            let h_clean = host
-                .strip_prefix("http://")
-                .or_else(|| host.strip_prefix("https://"))
-                .or_else(|| host.strip_prefix("socks5://"))
-                .or_else(|| host.strip_prefix("socks4://"))
-                .unwrap_or(host);
-            let auth = if !p.username.trim().is_empty() {
-                let u = utf8_percent_encode(p.username.trim(), NON_ALPHANUMERIC).to_string();
-                let pw = utf8_percent_encode(&p.password, NON_ALPHANUMERIC).to_string();
-                format!("{u}:{pw}@")
-            } else {
-                String::new()
-            };
-            Some(format!("{scheme}://{auth}{h_clean}:{port}"))
-        }
-        ProxyMode::System => {
-            let (sys_en, host, port, _pac) = crate::storage::read_windows_system_proxy();
-            if sys_en && !host.trim().is_empty() {
-                if port.trim().is_empty() {
-                    Some(format!("http://{}", host.trim()))
-                } else {
-                    Some(format!("http://{}:{}", host.trim(), port.trim()))
-                }
-            } else {
-                None
-            }
-        }
-        ProxyMode::None | ProxyMode::AutoScript => None,
-    }
-}
-
 async fn sleep_with_cancel(secs: u64, control_rx: &watch::Receiver<ControlSignal>) -> bool {
     let end = Instant::now() + Duration::from_secs(secs);
     while Instant::now() < end {
@@ -1106,7 +1051,7 @@ async fn run_download_job(
     global_throttle: SharedThrottle,
     snapshot: Arc<Mutex<LiveSnapshot>>,
 ) -> Result<(), String> {
-    if item.yt_watch_url.is_some() || is_store_blocked_media_url(&item.url) {
+    if is_store_blocked_media_url(&item.url) {
         return Err(
             "Streaming and DRM-protected media downloads are not supported in the Microsoft Store edition."
                 .to_string(),
@@ -2236,10 +2181,6 @@ fn smooth_rate_ema(prev: f64, raw: f64) -> f64 {
     }
 }
 
-fn ytdlp_concurrent_fragments(default_max_conn: u32) -> u32 {
-    default_max_conn.clamp(1, 16)
-}
-
 fn compute_rate(samples: &VecDeque<(Instant, u64)>) -> f64 {
     if samples.len() < 2 {
         return 0.0;
@@ -2361,23 +2302,6 @@ mod tests {
         assert!(settings.is_url_excluded("https://cdn.blocked.org/file.exe"));
     }
 
-    #[test]
-    fn test_parse_yt_progress_line() {
-        let p = parse_yt_progress_line("VEL|1048576|10485760|NA|2097152.5|4").unwrap();
-        assert_eq!(p.0, 1048576);
-        assert_eq!(p.1, Some(10485760));
-        assert!((p.2 - 2097152.5).abs() < 1.0);
-        assert_eq!(p.3, Some(4));
-
-        let est = parse_yt_progress_line("VEL|500|NA|2000|1000|NA").unwrap();
-        assert_eq!(est.0, 500);
-        assert_eq!(est.1, Some(2000));
-        assert!((est.2 - 1000.0).abs() < 1.0);
-        assert_eq!(est.3, None);
-
-        assert!(parse_yt_progress_line("[download] 10% of 50MiB").is_none());
-    }
-
     #[tokio::test]
     async fn test_shared_throttle_disabled_and_enabled() {
         let limit = Arc::new(AtomicU64::new(0));
@@ -2445,28 +2369,6 @@ mod tests {
     }
 
     #[test]
-    fn test_build_ytdlp_proxy_url() {
-        let mut s = AppSettings::default();
-        assert!(build_ytdlp_proxy_url(&s).is_none());
-
-        s.proxy.mode = ProxyMode::Manual;
-        s.proxy.host = "proxy.local".to_string();
-        s.proxy.port = "3128".to_string();
-        s.proxy.username = "user@one".to_string();
-        s.proxy.password = "p:w/1".to_string();
-        let u = build_ytdlp_proxy_url(&s).unwrap();
-        assert_eq!(u, "http://user%40one:p%3Aw%2F1@proxy.local:3128");
-
-        s.proxy.use_socks = true;
-        s.proxy.socks_v5 = true;
-        s.proxy.socks_host = "127.0.0.1".to_string();
-        s.proxy.socks_port = "1080".to_string();
-        s.proxy.username.clear();
-        s.proxy.password.clear();
-        assert_eq!(build_ytdlp_proxy_url(&s).unwrap(), "socks5://127.0.0.1:1080");
-    }
-
-    #[test]
     fn test_format_preallocate_error() {
         let disk_full = std::io::Error::from_raw_os_error(112);
         let msg = format_preallocate_error(
@@ -2508,15 +2410,6 @@ mod tests {
         assert!(build_download_client(&s).is_ok());
     }
 
-    #[test]
-    fn test_escape_ytdlp_output_path() {
-        let p = std::path::Path::new(r"D:\Videos\100% Working [1080p].mp4");
-        assert_eq!(
-            escape_ytdlp_output_path(p),
-            r"D:\Videos\100%% Working [1080p].mp4"
-        );
-    }
-
     #[tokio::test]
     async fn test_restart_or_resume_replaces_active_task() {
         let handle = tokio::runtime::Handle::current();
@@ -2549,10 +2442,6 @@ mod tests {
             cookies: None,
             auth_user: None,
             auth_pass: None,
-            yt_watch_url: None,
-            yt_height: None,
-            yt_audio_only: false,
-            yt_itag: None,
         };
         let mut settings = AppSettings::default();
         settings.connection.auto_retry_enabled = false;
@@ -2563,48 +2452,6 @@ mod tests {
         mgr.cancel(id);
         tokio::time::sleep(Duration::from_millis(80)).await;
         let _ = std::fs::remove_dir_all(&tmp_dir);
-    }
-
-    #[test]
-    fn test_detect_media_platform_and_youtube() {
-        assert_eq!(detect_media_platform("https://www.youtube.com/watch?v=abc"), "YouTube");
-        assert_eq!(detect_media_platform("https://youtu.be/abc"), "YouTube");
-        assert!(is_youtube_url("https://m.youtube.com/shorts/xyz"));
-        assert_eq!(detect_media_platform("https://www.facebook.com/reel/123"), "Facebook");
-        assert_eq!(detect_media_platform("https://fb.watch/abc123/"), "Facebook");
-        assert_eq!(detect_media_platform("https://www.instagram.com/reel/Cx123/"), "Instagram");
-        assert_eq!(detect_media_platform("https://www.tiktok.com/@user/video/12345"), "TikTok");
-        assert_eq!(detect_media_platform("https://x.com/user/status/999"), "X");
-        assert_eq!(detect_media_platform("https://twitter.com/user/status/999"), "X");
-        assert_eq!(detect_media_platform("https://example.com/video.mp4"), "Video");
-        assert!(!is_youtube_url("https://x.com/user/status/999"));
-        assert!(!is_youtube_url("not-a-url"));
-    }
-
-    #[test]
-    fn test_build_netscape_cookies_and_sanitization() {
-        let ig = build_netscape_cookies(
-            "https://www.instagram.com/reel/Cx123/",
-            "sessionid=abc\t123; ds_user_id=42\r\n; =ignored; empty=",
-        )
-        .unwrap();
-        assert!(ig.starts_with("# Netscape HTTP Cookie File\n"));
-        assert!(ig.contains(".instagram.com\tTRUE\t/\tTRUE\t0\tsessionid\tabc123\n"));
-        assert!(ig.contains(".instagram.com\tTRUE\t/\tTRUE\t0\tds_user_id\t42\n"));
-        assert!(!ig.contains("ignored"));
-
-        let x_ck = build_netscape_cookies(
-            "https://x.com/user/status/123",
-            "auth_token=tok123; ct0=csrf456",
-        )
-        .unwrap();
-        assert!(x_ck.contains(".x.com\tTRUE\t/\tTRUE\t0\tauth_token\ttok123\n"));
-        assert!(x_ck.contains(".twitter.com\tTRUE\t/\tTRUE\t0\tauth_token\ttok123\n"));
-        assert!(x_ck.contains(".x.com\tTRUE\t/\tTRUE\t0\tct0\tcsrf456\n"));
-        assert!(x_ck.contains(".twitter.com\tTRUE\t/\tTRUE\t0\tct0\tcsrf456\n"));
-
-        assert!(build_netscape_cookies("invalid-url", "a=b").is_none());
-        assert!(build_netscape_cookies("https://www.tiktok.com/@u/video/1", "   ; =x").is_none());
     }
 
     #[test]
@@ -2718,15 +2565,6 @@ mod tests {
         assert!((smooth_rate_ema(1000.0, 2000.0) - 1300.0).abs() < 1e-6);
         assert!((smooth_rate_ema(1000.0, 0.0) - 700.0).abs() < 1e-6);
         assert_eq!(smooth_rate_ema(0.5, 0.0), 0.0);
-    }
-
-    #[test]
-    fn test_ytdlp_concurrent_fragments() {
-        assert_eq!(ytdlp_concurrent_fragments(0), 1);
-        assert_eq!(ytdlp_concurrent_fragments(1), 1);
-        assert_eq!(ytdlp_concurrent_fragments(8), 8);
-        assert_eq!(ytdlp_concurrent_fragments(16), 16);
-        assert_eq!(ytdlp_concurrent_fragments(32), 16);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2868,10 +2706,6 @@ mod tests {
             cookies: None,
             auth_user: None,
             auth_pass: None,
-            yt_watch_url: None,
-            yt_height: None,
-            yt_audio_only: false,
-            yt_itag: None,
         };
         let mut settings = AppSettings::default();
         settings.connection.default_max_conn = 4;
@@ -2958,128 +2792,19 @@ pub fn is_store_blocked_media_url(url: &str) -> bool {
     if low.contains(".m3u8") || low.contains(".mpd") {
         return true;
     }
-    matches!(
-        detect_media_platform(url),
-        "YouTube" | "Facebook" | "Instagram" | "TikTok" | "X"
-    )
-}
-
-pub fn escape_ytdlp_output_path(path: &std::path::Path) -> String {
-    path.to_string_lossy().replace('%', "%%")
-}
-
-pub fn detect_media_platform(url: &str) -> &'static str {
-    let host = match Url::parse(url)
+    let Some(host) = Url::parse(url)
         .ok()
         .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
-    {
-        Some(h) => h,
-        None => return "Video",
+    else {
+        return false;
     };
     let is_domain = |d: &str| host == d || host.ends_with(&format!(".{d}"));
-    if is_domain("youtube.com") || is_domain("youtu.be") {
-        "YouTube"
-    } else if is_domain("facebook.com") || is_domain("fb.watch") {
-        "Facebook"
-    } else if is_domain("instagram.com") {
-        "Instagram"
-    } else if is_domain("tiktok.com") {
-        "TikTok"
-    } else if is_domain("x.com") || is_domain("twitter.com") {
-        "X"
-    } else {
-        "Video"
-    }
-}
-
-pub fn is_youtube_url(url: &str) -> bool {
-    detect_media_platform(url) == "YouTube"
-}
-
-fn build_netscape_cookies(target_url: &str, cookie_header: &str) -> Option<String> {
-    let host = Url::parse(target_url).ok()?.host_str()?.to_ascii_lowercase();
-    let clean_host = host
-        .strip_prefix("www.")
-        .or_else(|| host.strip_prefix("m."))
-        .or_else(|| host.strip_prefix("web."))
-        .unwrap_or(&host);
-
-    let domains: Vec<String> = if host == "x.com"
-        || host.ends_with(".x.com")
-        || host == "twitter.com"
-        || host.ends_with(".twitter.com")
-    {
-        vec![".x.com".to_string(), ".twitter.com".to_string()]
-    } else {
-        vec![format!(".{clean_host}")]
-    };
-
-    let mut out = String::from("# Netscape HTTP Cookie File\n");
-    let mut count = 0usize;
-    for pair in cookie_header.split(';') {
-        let Some((raw_name, raw_val)) = pair.split_once('=') else {
-            continue;
-        };
-        let name = raw_name.replace(['\r', '\n', '\t'], "").trim().to_string();
-        let val = raw_val.replace(['\r', '\n', '\t'], "").trim().to_string();
-        if name.is_empty() {
-            continue;
-        }
-        for domain in &domains {
-            out.push_str(&format!("{domain}\tTRUE\t/\tTRUE\t0\t{name}\t{val}\n"));
-            count += 1;
-        }
-    }
-
-    if count == 0 {
-        None
-    } else {
-        Some(out)
-    }
-}
-
-struct TempCookieFile(PathBuf);
-
-impl Drop for TempCookieFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-fn parse_yt_progress_line(line: &str) -> Option<(u64, Option<u64>, f64, Option<u64>)> {
-    let trimmed = line.trim();
-    if !trimmed.starts_with("VEL|") {
-        return None;
-    }
-    let parts: Vec<&str> = trimmed.split('|').collect();
-    if parts.len() < 6 {
-        return None;
-    }
-    let parse_opt_u64 = |s: &str| -> Option<u64> {
-        let t = s.trim();
-        if t.is_empty() || t == "NA" || t == "None" {
-            return None;
-        }
-        t.parse::<f64>().ok().filter(|v| *v >= 0.0).map(|v| v.round() as u64)
-    };
-    let downloaded = parse_opt_u64(parts[1]).unwrap_or(0);
-    let total = parse_opt_u64(parts[2]).or_else(|| parse_opt_u64(parts[3]));
-    let speed = parts[4].trim().parse::<f64>().ok().filter(|v| *v >= 0.0).unwrap_or(0.0);
-    let eta = parse_opt_u64(parts[5]);
-    Some((downloaded, total, speed, eta))
-}
-
-#[allow(dead_code)]
-async fn run_ytdlp_download_job(
-    _item: DownloadItem,
-    _settings: AppSettings,
-    _client: Client,
-    _control_rx: watch::Receiver<ControlSignal>,
-    _global_throttle: SharedThrottle,
-    _snapshot: Arc<Mutex<LiveSnapshot>>,
-) -> Result<(), String> {
-    Err(
-        "Streaming and DRM-protected media downloads are not supported in the Microsoft Store edition."
-            .to_string(),
-    )
+    is_domain("youtube.com")
+        || is_domain("youtu.be")
+        || is_domain("facebook.com")
+        || is_domain("fb.watch")
+        || is_domain("instagram.com")
+        || is_domain("tiktok.com")
+        || is_domain("x.com")
+        || is_domain("twitter.com")
 }

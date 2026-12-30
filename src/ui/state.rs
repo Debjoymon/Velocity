@@ -74,10 +74,6 @@ pub struct DownloadInfoState {
     pub cookies: Option<String>,
     pub auth_user: Option<String>,
     pub auth_pass: Option<String>,
-    pub yt_watch_url: Option<String>,
-    pub yt_height: Option<u32>,
-    pub yt_audio_only: bool,
-    pub yt_itag: Option<u32>,
     pub user_edited_path: bool,
     pub user_edited_cat: bool,
 }
@@ -809,10 +805,6 @@ impl NativeApp {
         cookies: Option<String>,
         auth_user: Option<String>,
         auth_pass: Option<String>,
-        yt_watch_url: Option<String>,
-        yt_height: Option<u32>,
-        yt_audio_only: bool,
-        yt_itag: Option<u32>,
         start_now: bool,
     ) -> DownloadItem {
         let id = Uuid::new_v4();
@@ -851,10 +843,6 @@ impl NativeApp {
             cookies,
             auth_user,
             auth_pass,
-            yt_watch_url,
-            yt_height,
-            yt_audio_only,
-            yt_itag,
         };
         self.downloads.push(item.clone());
         self.selected_id = Some(id);

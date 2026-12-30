@@ -15,10 +15,6 @@ pub struct CaptureRequest {
     pub referer: Option<String>,
     pub user_agent: Option<String>,
     pub cookies: Option<String>,
-    pub yt_watch_url: Option<String>,
-    pub yt_height: Option<u32>,
-    pub yt_audio_only: bool,
-    pub yt_itag: Option<u32>,
     pub content_length: Option<u64>,
 }
 
@@ -44,14 +40,6 @@ struct BrowserCapturePayload {
     referer: Option<String>,
     user_agent: Option<String>,
     cookies: Option<String>,
-    #[serde(default)]
-    yt_watch_url: Option<String>,
-    #[serde(default)]
-    yt_height: Option<u32>,
-    #[serde(default)]
-    yt_audio_only: bool,
-    #[serde(default)]
-    yt_itag: Option<u32>,
     #[serde(default)]
     content_length: Option<u64>,
 }
@@ -312,10 +300,6 @@ pub fn spawn_capture_bridge(
                                     referer: payload.referrer.or(payload.referer),
                                     user_agent: payload.user_agent,
                                     cookies: payload.cookies,
-                                    yt_watch_url: payload.yt_watch_url,
-                                    yt_height: payload.yt_height,
-                                    yt_audio_only: payload.yt_audio_only,
-                                    yt_itag: payload.yt_itag,
                                     content_length: payload.content_length,
                                 });
                                 let body = r#"{"ok":true}"#;
@@ -385,10 +369,6 @@ pub fn spawn_clipboard_watcher(
                     referer: None,
                     user_agent: None,
                     cookies: None,
-                    yt_watch_url: None,
-                    yt_height: None,
-                    yt_audio_only: false,
-                    yt_itag: None,
                     content_length: None,
                 });
             }
@@ -442,26 +422,6 @@ mod tests {
         assert_eq!(p.links.len(), 2);
         assert_eq!(p.links[0].text.as_deref(), Some("Part 1"));
         assert_eq!(p.cookies.as_deref(), Some("token=secret"));
-    }
-
-    #[test]
-    fn test_youtube_capture_payload_deserialization() {
-        let json = r#"{
-            "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-            "filename": "Sample Video [1080p].mp4",
-            "referrer": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-            "yt_watch_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-            "yt_height": 1080,
-            "yt_audio_only": false,
-            "yt_itag": 137,
-            "content_length": 88290099
-        }"#;
-        let p: BrowserCapturePayload = serde_json::from_str(json).unwrap();
-        assert_eq!(p.yt_watch_url.as_deref(), Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
-        assert_eq!(p.yt_height, Some(1080));
-        assert!(!p.yt_audio_only);
-        assert_eq!(p.yt_itag, Some(137));
-        assert_eq!(p.content_length, Some(88290099));
     }
 
     #[test]

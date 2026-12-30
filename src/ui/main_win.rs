@@ -8,7 +8,7 @@ use crate::ui::extra_wins::{
     handle_browser_refresh_capture, handle_update_event, open_add_url_window,
     open_batch_links_window, open_complete_window, open_extension_setup_window,
     open_properties_window, open_refresh_address_window, open_scheduler_window,
-    open_speed_limiter_window, open_updater_window,
+    open_speed_limiter_window,
 };
 use crate::ui::options_win::open_options_window;
 use crate::ui::progress_win::{open_progress_window, refresh_progress_window};
@@ -1746,10 +1746,6 @@ unsafe extern "system" fn main_wnd_proc(
                         req.cookies,
                         None,
                         None,
-                        req.yt_watch_url,
-                        req.yt_height,
-                        req.yt_audio_only,
-                        req.yt_itag,
                         req.content_length,
                     );
                 } else {
@@ -1757,16 +1753,11 @@ unsafe extern "system" fn main_wnd_proc(
                         let mut opt = cell.borrow_mut();
                         let app = opt.as_mut().unwrap();
                         let fname = clean_name.unwrap_or_else(|| crate::engine::extract_filename(None, &req.url));
-                        let cat = if req.yt_watch_url.is_some() {
-                            if req.yt_audio_only { "Music".to_string() } else { "Video".to_string() }
-                        } else {
-                            crate::model::detect_category(&fname, &app.settings)
-                        };
+                        let cat = crate::model::detect_category(&fname, &app.settings);
                         let path = app.settings.dir_for_category(&cat).join(&fname);
                         let item = app.create_download_item(
                             req.url, None, fname, path, cat, String::new(), req.content_length, false,
-                            req.referer, req.user_agent, req.cookies, None, None,
-                            req.yt_watch_url, req.yt_height, req.yt_audio_only, req.yt_itag, true,
+                            req.referer, req.user_agent, req.cookies, None, None, true,
                         );
                         Some(item.id)
                     });

@@ -721,12 +721,6 @@ pub fn run_virus_scanner(settings: &AppSettings, downloaded_file: &Path) {
     let _ = cmd.spawn();
 }
 
-pub fn bin_dir() -> PathBuf {
-    let dir = data_dir().join("bin");
-    let _ = std::fs::create_dir_all(&dir);
-    dir
-}
-
 fn find_on_path(exe_name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
@@ -736,32 +730,6 @@ fn find_on_path(exe_name: &str) -> Option<PathBuf> {
         }
     }
     None
-}
-
-pub fn find_yt_dlp() -> Option<PathBuf> {
-    let local = bin_dir().join("yt-dlp.exe");
-    if local.is_file() {
-        return Some(local);
-    }
-    find_on_path("yt-dlp.exe")
-}
-
-pub fn find_ffmpeg() -> Option<PathBuf> {
-    let local = bin_dir().join("ffmpeg.exe");
-    if local.is_file() {
-        return Some(local);
-    }
-    find_on_path("ffmpeg.exe")
-}
-
-pub async fn ensure_yt_dlp(client: &reqwest::Client) -> Result<PathBuf, String> {
-    let _ = client;
-    Err("External media tools are disabled in the Microsoft Store edition.".to_string())
-}
-
-pub async fn ensure_ffmpeg(client: &reqwest::Client) -> Result<PathBuf, String> {
-    let _ = client;
-    Err("External media tools are disabled in the Microsoft Store edition.".to_string())
 }
 
 #[cfg(test)]
