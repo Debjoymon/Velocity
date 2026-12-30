@@ -23,6 +23,73 @@ use uuid::Uuid;
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const MIN_SPLIT_SIZE: u64 = 262_144; // 256 KB
 const MIN_STEAL_REMAINING: u64 = 524_288; // 512 KB
+const WORKER_WRITE_BUF_BYTES: usize = 256 * 1024; // 256 KB
+const WORKER_FLUSH_INTERVAL_MS: u64 = 200;
+const _: () = assert!(WORKER_WRITE_BUF_BYTES <= MIN_STEAL_REMAINING as usize);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StreamExit {
+    Completed,
+    PausedOrCancelled,
+    QuotaReached,
+    StreamEnded,
+    TransientErr(String),
+}
+
+fn flush_worker_buffer(
+    file: &File,
+    part_path: &std::path::Path,
+    idx: usize,
+    segs_shared: &Arc<Mutex<Vec<SegmentProgress>>>,
+    session_bytes: &Arc<AtomicU64>,
+    write_offset: &mut u64,
+    buf: &mut Vec<u8>,
+) -> Result<(u64, bool), String> {
+    if buf.is_empty() {
+        return Ok((0, false));
+    }
+
+    let seg_end = {
+        let segs = segs_shared.lock().unwrap();
+        segs[idx].end
+    };
+    if *write_offset > seg_end {
+        buf.clear();
+        let mut segs = segs_shared.lock().unwrap();
+        if let Some(s) = segs.get_mut(idx) {
+            s.info = "Completed".to_string();
+        }
+        return Ok((0, true));
+    }
+
+    let max_take = (seg_end - *write_offset + 1) as usize;
+    let take = buf.len().min(max_take);
+    write_at_offset(file, *write_offset, &buf[..take]).map_err(|e| {
+        if e.raw_os_error() == Some(112) {
+            format!("Not enough space on {}", drive_or_dir_label(part_path))
+        } else {
+            format!("Disk write error: {e}")
+        }
+    })?;
+
+    let take_u64 = take as u64;
+    *write_offset += take_u64;
+    session_bytes.fetch_add(take_u64, Ordering::Relaxed);
+
+    let done = {
+        let mut segs = segs_shared.lock().unwrap();
+        let s = &mut segs[idx];
+        s.downloaded = (*write_offset - s.start).min(s.len());
+        if *write_offset > s.end {
+            s.info = "Completed".to_string();
+            true
+        } else {
+            false
+        }
+    };
+    buf.clear();
+    Ok((take_u64, done))
+}
 
 #[derive(Debug, Clone)]
 pub struct ExtraRequestHeaders {
@@ -1952,89 +2019,121 @@ async fn download_segment(
 
         let mut stream = resp.bytes_stream();
         let mut cursor = req_start;
-        let mut transient_err: Option<String> = None;
+        let mut write_buf: Vec<u8> = Vec::with_capacity(WORKER_WRITE_BUF_BYTES);
+        let mut last_flush = Instant::now();
+        let mut exit = StreamExit::StreamEnded;
 
         loop {
             if *control_rx.borrow() != ControlSignal::Run {
-                return Ok(SegmentOutcome::Done);
+                exit = StreamExit::PausedOrCancelled;
+                break;
             }
             if quota_enabled
-                && initial_quota_used + session_bytes.load(Ordering::Relaxed) >= quota_limit_bytes
+                && initial_quota_used + session_bytes.load(Ordering::Relaxed) + write_buf.len() as u64
+                    >= quota_limit_bytes
             {
-                let mut segs = segs_shared.lock().unwrap();
-                if let Some(s) = segs.get_mut(idx) {
-                    s.info = "Download limit reached".to_string();
-                }
-                return Ok(SegmentOutcome::Done);
+                exit = StreamExit::QuotaReached;
+                break;
             }
 
             let chunk_res = match tokio::time::timeout(Duration::from_secs(30), stream.next()).await {
                 Ok(Some(res)) => res,
-                Ok(None) => break,
+                Ok(None) => {
+                    exit = StreamExit::StreamEnded;
+                    break;
+                }
                 Err(_) => {
-                    transient_err = Some("Read timed out".to_string());
+                    exit = StreamExit::TransientErr("Read timed out".to_string());
                     break;
                 }
             };
 
             match chunk_res {
                 Ok(chunk) => {
-                    // Check dynamic end boundary (in case another worker stole our tail!)
                     let seg_end = {
                         let segs = segs_shared.lock().unwrap();
                         segs[idx].end
                     };
-                    if cursor > seg_end {
-                        let mut segs = segs_shared.lock().unwrap();
-                        segs[idx].info = "Completed".to_string();
-                        return Ok(SegmentOutcome::Done);
+                    if cursor + write_buf.len() as u64 > seg_end {
+                        exit = StreamExit::Completed;
+                        break;
                     }
-                    let max_take = (seg_end - cursor + 1) as usize;
-                    let slice = if chunk.len() > max_take {
-                        &chunk[..max_take]
-                    } else {
-                        &chunk[..]
-                    };
-                    let take_len = slice.len() as u64;
-                    if take_len > 0 {
+                    if !chunk.is_empty() {
                         attempt = 0;
+                        write_buf.extend_from_slice(&chunk);
                     }
-                    tokio::task::block_in_place(|| write_at_offset(file, cursor, slice))
-                        .map_err(|e| {
-                            if e.raw_os_error() == Some(112) {
-                                format!("Not enough space on {}", drive_or_dir_label(part_path))
-                            } else {
-                                format!("Disk write error: {e}")
-                            }
+                    if write_buf.len() >= WORKER_WRITE_BUF_BYTES
+                        || last_flush.elapsed() >= Duration::from_millis(WORKER_FLUSH_INTERVAL_MS)
+                    {
+                        let (flushed, done) = tokio::task::block_in_place(|| {
+                            flush_worker_buffer(
+                                file,
+                                part_path,
+                                idx,
+                                segs_shared,
+                                session_bytes,
+                                &mut cursor,
+                                &mut write_buf,
+                            )
                         })?;
-                    cursor += take_len;
-                    session_bytes.fetch_add(take_len, Ordering::Relaxed);
-
-                    let done = {
-                        let mut segs = segs_shared.lock().unwrap();
-                        let s = &mut segs[idx];
-                        s.downloaded = (cursor - s.start).min(s.len());
-                        if cursor > s.end {
-                            s.info = "Completed".to_string();
-                            true
-                        } else {
-                            false
+                        last_flush = Instant::now();
+                        if flushed > 0 {
+                            throttle.consume(flushed).await;
+                            global_throttle.consume(flushed).await;
                         }
-                    };
-
-                    throttle.consume(take_len).await;
-                    global_throttle.consume(take_len).await;
-                    if done {
-                        return Ok(SegmentOutcome::Done);
+                        if done {
+                            exit = StreamExit::Completed;
+                            break;
+                        }
                     }
                 }
                 Err(e) => {
-                    transient_err = Some(e.to_string());
+                    exit = StreamExit::TransientErr(e.to_string());
                     break;
                 }
             }
         }
+
+        // Centralized flush for every stream exit path (complete, pause, cancel, quota, error, EOF)
+        if !write_buf.is_empty() {
+            let (flushed, done) = tokio::task::block_in_place(|| {
+                flush_worker_buffer(
+                    file,
+                    part_path,
+                    idx,
+                    segs_shared,
+                    session_bytes,
+                    &mut cursor,
+                    &mut write_buf,
+                )
+            })?;
+            if flushed > 0 && !matches!(exit, StreamExit::PausedOrCancelled) {
+                throttle.consume(flushed).await;
+                global_throttle.consume(flushed).await;
+            }
+            if done {
+                exit = StreamExit::Completed;
+            }
+        }
+
         drop(_receiving_guard);
+
+        let transient_err = match exit {
+            StreamExit::Completed | StreamExit::PausedOrCancelled => {
+                return Ok(SegmentOutcome::Done);
+            }
+            StreamExit::QuotaReached => {
+                let mut segs = segs_shared.lock().unwrap();
+                if let Some(s) = segs.get_mut(idx) {
+                    if !s.is_complete() {
+                        s.info = "Download limit reached".to_string();
+                    }
+                }
+                return Ok(SegmentOutcome::Done);
+            }
+            StreamExit::StreamEnded => None,
+            StreamExit::TransientErr(msg) => Some(msg),
+        };
 
         // Check if complete after stream ends
         let remaining = {
@@ -2458,6 +2557,99 @@ mod tests {
 
         assert!(build_netscape_cookies("invalid-url", "a=b").is_none());
         assert!(build_netscape_cookies("https://www.tiktok.com/@u/video/1", "   ; =x").is_none());
+    }
+
+    #[test]
+    fn test_flush_worker_buffer_normal_and_truncated_end() {
+        let id = Uuid::new_v4();
+        let tmp_dir = std::env::temp_dir().join(format!("vel_flush_test_{}", id.simple()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let part_path = tmp_dir.join("part.bin");
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&part_path)
+            .unwrap();
+        // Sentinel bytes so we can verify nothing is written past truncated end
+        write_at_offset(&file, 0, &vec![0xAAu8; 32]).unwrap();
+
+        let segs_shared = Arc::new(Mutex::new(vec![SegmentProgress {
+            id: 1,
+            start: 0,
+            end: 19,
+            downloaded: 0,
+            info: "Receiving data...".to_string(),
+        }]));
+        let session_bytes = Arc::new(AtomicU64::new(0));
+        let mut write_offset = 0u64;
+
+        // 1. Normal flush of 8 bytes
+        let mut buf = b"ABCDEFGH".to_vec();
+        let (written, done) = flush_worker_buffer(
+            &file,
+            &part_path,
+            0,
+            &segs_shared,
+            &session_bytes,
+            &mut write_offset,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(written, 8);
+        assert!(!done);
+        assert!(buf.is_empty());
+        assert_eq!(write_offset, 8);
+        assert_eq!(session_bytes.load(Ordering::Relaxed), 8);
+        assert_eq!(segs_shared.lock().unwrap()[0].downloaded, 8);
+
+        // 2. Simulate work-stealing shrinking seg.end from 19 to 11 (only 4 bytes left: 8..=11)
+        segs_shared.lock().unwrap()[0].end = 11;
+        buf = b"1234567890".to_vec();
+        let (written, done) = flush_worker_buffer(
+            &file,
+            &part_path,
+            0,
+            &segs_shared,
+            &session_bytes,
+            &mut write_offset,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(written, 4);
+        assert!(done);
+        assert!(buf.is_empty());
+        assert_eq!(write_offset, 12);
+        assert_eq!(session_bytes.load(Ordering::Relaxed), 12);
+        {
+            let segs = segs_shared.lock().unwrap();
+            assert_eq!(segs[0].downloaded, segs[0].len());
+            assert_eq!(segs[0].info, "Completed");
+        }
+
+        // 3. Subsequent flush past seg.end writes 0 bytes and leaves sentinel intact
+        buf = b"ZZZZ".to_vec();
+        let (written, done) = flush_worker_buffer(
+            &file,
+            &part_path,
+            0,
+            &segs_shared,
+            &session_bytes,
+            &mut write_offset,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(written, 0);
+        assert!(done);
+        assert!(buf.is_empty());
+        assert_eq!(session_bytes.load(Ordering::Relaxed), 12);
+
+        drop(file);
+        let data = std::fs::read(&part_path).unwrap();
+        assert_eq!(&data[..12], b"ABCDEFGH1234");
+        assert!(data[12..32].iter().all(|&b| b == 0xAA));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
 
