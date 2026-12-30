@@ -1220,7 +1220,7 @@ async fn run_download_job(
         .open(&part_path)
         .map_err(|e| format!("Cannot open part file: {e}"))?;
     file.set_len(total)
-        .map_err(|e| format!("Cannot preallocate file: {e}"))?;
+        .map_err(|e| format_preallocate_error(&part_path, total, &e))?;
     let file = Arc::new(file);
 
     let segs_shared = Arc::new(Mutex::new(initial_segments.clone()));
@@ -1697,6 +1697,26 @@ fn finalize_part_file(
     Ok(target)
 }
 
+pub fn format_preallocate_error(part_path: &std::path::Path, total: u64, err: &std::io::Error) -> String {
+    if err.raw_os_error() == Some(112) {
+        let loc = {
+            let s = part_path.to_string_lossy();
+            let bytes = s.as_bytes();
+            if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                format!("{}:\\", bytes[0].to_ascii_uppercase() as char)
+            } else {
+                part_path
+                    .parent()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .filter(|p| !p.is_empty())
+                    .unwrap_or_else(|| "disk".to_string())
+            }
+        };
+        return format!("Not enough space on {loc} (need {})", crate::model::format_size(total));
+    }
+    format!("Cannot preallocate file: {err}")
+}
+
 fn compute_rate(samples: &VecDeque<(Instant, u64)>) -> f64 {
     if samples.len() < 2 {
         return 0.0;
@@ -1921,6 +1941,20 @@ mod tests {
         s.proxy.username.clear();
         s.proxy.password.clear();
         assert_eq!(build_ytdlp_proxy_url(&s).unwrap(), "socks5://127.0.0.1:1080");
+    }
+
+    #[test]
+    fn test_format_preallocate_error() {
+        let disk_full = std::io::Error::from_raw_os_error(112);
+        let msg = format_preallocate_error(
+            std::path::Path::new(r"g:\game.zip.vdm.part"),
+            22_673_881_121,
+            &disk_full,
+        );
+        assert_eq!(msg, "Not enough space on G:\\ (need 21.12 GB)");
+        let other = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        assert!(format_preallocate_error(std::path::Path::new(r"D:\a.part"), 100, &other)
+            .starts_with("Cannot preallocate file:"));
     }
 }
 

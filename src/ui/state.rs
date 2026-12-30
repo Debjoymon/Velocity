@@ -78,6 +78,8 @@ pub struct DownloadInfoState {
     pub yt_height: Option<u32>,
     pub yt_audio_only: bool,
     pub yt_itag: Option<u32>,
+    pub user_edited_path: bool,
+    pub user_edited_cat: bool,
 }
 
 pub struct ProgressWinState {

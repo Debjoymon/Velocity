@@ -38,6 +38,48 @@ const IDC_DI_PREVIEW: usize = 4004;
 const IDC_DI_LATER: usize = 4005;
 const IDC_DI_START: usize = 4006;
 const IDC_DI_CANCEL: usize = 4007;
+const IDC_DI_SAVE_EDIT: usize = 4009;
+const IDC_DI_REM_DIR: usize = 4010;
+const EN_CHANGE: usize = 0x0300;
+
+thread_local! {
+    static DI_SYNCING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn set_edit_text_silently(hwnd: HWND, text: &str) {
+    DI_SYNCING.with(|f| f.set(true));
+    set_window_text(hwnd, text);
+    DI_SYNCING.with(|f| f.set(false));
+}
+
+pub fn extract_parent_dir(save_path: &str) -> Option<String> {
+    let trimmed = save_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(trimmed);
+    let parent = p.parent()?;
+    let s = parent.to_string_lossy().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+pub fn sync_save_path_with_dir(current_save: &str, fallback_name: &str, new_dir: &str) -> String {
+    let dir = new_dir.trim();
+    let fname = PathBuf::from(current_save.trim())
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback_name.to_string());
+    if dir.is_empty() {
+        fname
+    } else {
+        PathBuf::from(dir).join(fname).to_string_lossy().to_string()
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub fn open_download_info_window(
@@ -153,7 +195,7 @@ pub fn open_download_info_window(
 
         // Save As
         create_child(0, "STATIC", "Save As", WS_CHILD | WS_VISIBLE | SS_RIGHT as u32, 12, 88, 82, 20, hwnd, 0, font);
-        let save_edit = create_child(0, "EDIT", &save_as, WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL as u32, 104, 84, 376, 26, hwnd, 0, font);
+        let save_edit = create_child(0, "EDIT", &save_as, WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL as u32, 104, 84, 376, 26, hwnd, IDC_DI_SAVE_EDIT, font);
         create_child(0, "BUTTON", "...", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 486, 83, 34, 28, hwnd, IDC_DI_BROWSE, font);
 
         // Remember path group box + overlapping checkbox
@@ -161,7 +203,7 @@ pub fn open_download_info_window(
         let rem_title = format!("Remember this path for \"{category}\" category");
         let rem_check = create_child(0, "BUTTON", &rem_title, WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX as u32, 114, 118, 344, 20, hwnd, IDC_DI_REM_CHK, font);
         SendMessageW(rem_check, BM_SETCHECK, if rem_checked { BST_CHECKED } else { BST_UNCHECKED } as usize, 0);
-        let rem_dir_edit = create_child(0, "EDIT", &dir, WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL as u32, 114, 146, 394, 26, hwnd, 0, font);
+        let rem_dir_edit = create_child(0, "EDIT", &dir, WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL as u32, 114, 146, 394, 26, hwnd, IDC_DI_REM_DIR, font);
         EnableWindow(rem_dir_edit, if rem_checked { 1 } else { 0 });
 
         // Description
@@ -258,6 +300,8 @@ pub fn open_download_info_window(
                 yt_height,
                 yt_audio_only,
                 yt_itag,
+                user_edited_path: false,
+                user_edited_cat: false,
             });
         });
 
@@ -267,58 +311,158 @@ pub fn open_download_info_window(
 }
 
 pub fn update_download_info_probe(url: &str, res: Result<ProbeResult, String>) {
-    unsafe {
-        APP.with(|c| {
-            let mut opt = c.borrow_mut();
-            let Some(a) = opt.as_mut() else { return };
-            let Some(di) = a.download_info.as_mut() else { return };
-            if di.url != url {
-                return;
-            }
-            di.probing = false;
-            match res {
-                Ok(probe) => {
-                    di.probe_error = None;
-                    di.final_url = Some(probe.final_url);
-                    di.content_length = probe.content_length;
-                    di.resume_capable = probe.resume_capable;
-                    di.headers_preview = probe.headers_preview;
-                    if let Some(sz) = probe.content_length {
-                        set_window_text(di.size_label, &format_size(sz));
-                    } else {
-                        set_window_text(di.size_label, "Unknown");
-                    }
-                    if !probe.file_name.is_empty() {
-                        di.file_name = probe.file_name.clone();
+    enum ProbeUiUpdate {
+        Ok {
+            size_label: HWND,
+            size_text: String,
+            preview_box: HWND,
+            preview_text: String,
+            icon_ctrl: HWND,
+            icon_handle: Option<windows_sys::Win32::UI::WindowsAndMessaging::HICON>,
+            cat_combo: HWND,
+            cat_sel: Option<usize>,
+            rem_check: HWND,
+            rem_check_text: Option<String>,
+            rem_dir_edit: HWND,
+            new_rem_dir: Option<String>,
+            save_edit: HWND,
+            new_save_path: Option<String>,
+        },
+        Err {
+            size_label: HWND,
+            preview_box: HWND,
+            preview_text: String,
+        },
+    }
+
+    let ui_upd = APP.with(|c| {
+        let mut opt = c.borrow_mut();
+        let a = opt.as_mut()?;
+        let di = a.download_info.as_mut()?;
+        if di.url != url {
+            return None;
+        }
+        di.probing = false;
+        match res {
+            Ok(probe) => {
+                di.probe_error = None;
+                di.final_url = Some(probe.final_url);
+                di.content_length = probe.content_length;
+                di.resume_capable = probe.resume_capable;
+                di.headers_preview = probe.headers_preview;
+                let size_text = probe
+                    .content_length
+                    .map(format_size)
+                    .unwrap_or_else(|| "Unknown".to_string());
+
+                let mut icon_handle = None;
+                let mut cat_sel = None;
+                let mut rem_check_text = None;
+                let mut new_rem_dir = None;
+                let mut new_save_path = None;
+
+                if !probe.file_name.is_empty() {
+                    di.file_name = probe.file_name.clone();
+                    icon_handle = Some(a.icons.file_48(file_icon_kind_for(&di.file_name)));
+
+                    if !di.user_edited_cat {
                         let cat = detect_category(&di.file_name, &a.settings);
                         di.category = cat.clone();
-                        let dir = a.settings.dir_for_category(&cat);
-                        set_window_text(di.rem_dir_edit, &dir.to_string_lossy());
-                        set_window_text(di.save_edit, &dir.join(&di.file_name).to_string_lossy());
-                        set_window_text(di.rem_check, &format!("Remember this path for \"{cat}\" category"));
+                        rem_check_text = Some(format!("Remember this path for \"{cat}\" category"));
                         let cats = a.settings.all_categories();
-                        if let Some(idx) = cats.iter().position(|x| x == &cat) {
-                            SendMessageW(di.cat_combo, CB_SETCURSEL, idx, 0);
-                        }
-                        let ic = a.icons.file_48(file_icon_kind_for(&di.file_name));
-                        SendMessageW(di.icon_ctrl, STM_SETICON, ic as usize, 0);
+                        cat_sel = cats.iter().position(|x| x == &cat);
                     }
-                    let mut ptxt = format!(
-                        "Resume capability: {}\r\n",
-                        if di.resume_capable { "Yes" } else { "No" }
-                    );
-                    for (k, v) in &di.headers_preview {
-                        ptxt.push_str(&format!("{k}: {v}\r\n"));
+
+                    // Preserve the user's chosen directory (e.g. D:\) if edited while probing!
+                    if !di.user_edited_path {
+                        let dir = a.settings.dir_for_category(&di.category);
+                        new_rem_dir = Some(dir.to_string_lossy().to_string());
+                        new_save_path = Some(dir.join(&di.file_name).to_string_lossy().to_string());
                     }
-                    set_window_text(di.preview_box, &ptxt);
                 }
-                Err(err) => {
-                    di.probe_error = Some(err.clone());
-                    set_window_text(di.size_label, "Unknown");
-                    set_window_text(di.preview_box, &format!("Note: {err}"));
+
+                let mut ptxt = format!(
+                    "Resume capability: {}\r\n",
+                    if di.resume_capable { "Yes" } else { "No" }
+                );
+                for (k, v) in &di.headers_preview {
+                    ptxt.push_str(&format!("{k}: {v}\r\n"));
                 }
+
+                Some(ProbeUiUpdate::Ok {
+                    size_label: di.size_label,
+                    size_text,
+                    preview_box: di.preview_box,
+                    preview_text: ptxt,
+                    icon_ctrl: di.icon_ctrl,
+                    icon_handle,
+                    cat_combo: di.cat_combo,
+                    cat_sel,
+                    rem_check: di.rem_check,
+                    rem_check_text,
+                    rem_dir_edit: di.rem_dir_edit,
+                    new_rem_dir,
+                    save_edit: di.save_edit,
+                    new_save_path,
+                })
             }
-        });
+            Err(err) => {
+                di.probe_error = Some(err.clone());
+                Some(ProbeUiUpdate::Err {
+                    size_label: di.size_label,
+                    preview_box: di.preview_box,
+                    preview_text: format!("Note: {err}"),
+                })
+            }
+        }
+    });
+
+    unsafe {
+        match ui_upd {
+            Some(ProbeUiUpdate::Ok {
+                size_label,
+                size_text,
+                preview_box,
+                preview_text,
+                icon_ctrl,
+                icon_handle,
+                cat_combo,
+                cat_sel,
+                rem_check,
+                rem_check_text,
+                rem_dir_edit,
+                new_rem_dir,
+                save_edit,
+                new_save_path,
+            }) => {
+                set_window_text(size_label, &size_text);
+                if let Some(d) = new_rem_dir {
+                    set_edit_text_silently(rem_dir_edit, &d);
+                }
+                if let Some(s) = new_save_path {
+                    set_edit_text_silently(save_edit, &s);
+                }
+                if let Some(t) = rem_check_text {
+                    set_window_text(rem_check, &t);
+                }
+                if let Some(idx) = cat_sel {
+                    SendMessageW(cat_combo, CB_SETCURSEL, idx, 0);
+                }
+                if let Some(ic) = icon_handle {
+                    SendMessageW(icon_ctrl, STM_SETICON, ic as usize, 0);
+                }
+                set_window_text(preview_box, &preview_text);
+            }
+            Some(ProbeUiUpdate::Err {
+                size_label,
+                preview_box,
+                preview_text,
+            }) => {
+                set_window_text(size_label, "Unknown");
+                set_window_text(preview_box, &preview_text);
+            }
+            None => {}
+        }
     }
 }
 
@@ -338,26 +482,80 @@ unsafe extern "system" fn download_info_proc(
         WM_COMMAND => {
             let id = wparam & 0xFFFF;
             let code = (wparam >> 16) & 0xFFFF;
-            if id == IDC_DI_CAT && code == CBN_SELCHANGE as usize {
-                APP.with(|c| {
+            if id == IDC_DI_SAVE_EDIT && code == EN_CHANGE {
+                if DI_SYNCING.with(|f| f.get()) {
+                    return 0;
+                }
+                let save_hwnd = lparam as HWND;
+                let txt = get_window_text(save_hwnd);
+                let rem_opt = APP.with(|c| {
                     let mut opt = c.borrow_mut();
-                    let a = opt.as_mut().unwrap();
-                    if let Some(di) = a.download_info.as_mut() {
-                        let idx = SendMessageW(di.cat_combo, CB_GETCURSEL, 0, 0) as usize;
-                        let cats = a.settings.all_categories();
-                        if let Some(cat) = cats.get(idx) {
-                            di.category = cat.clone();
-                            let dir = a.settings.dir_for_category(cat);
-                            let fname = PathBuf::from(get_window_text(di.save_edit))
-                                .file_name()
-                                .map(|s| s.to_string_lossy().to_string())
-                                .unwrap_or_else(|| di.file_name.clone());
-                            set_window_text(di.rem_dir_edit, &dir.to_string_lossy());
-                            set_window_text(di.save_edit, &dir.join(fname).to_string_lossy());
-                            set_window_text(di.rem_check, &format!("Remember this path for \"{cat}\" category"));
-                        }
+                    let a = opt.as_mut()?;
+                    let di = a.download_info.as_mut()?;
+                    di.user_edited_path = true;
+                    if let Some(n) = PathBuf::from(txt.trim())
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .filter(|s| !s.is_empty())
+                    {
+                        di.file_name = n;
                     }
+                    Some(di.rem_dir_edit)
                 });
+                if let (Some(rem_hwnd), Some(parent)) = (rem_opt, extract_parent_dir(&txt)) {
+                    set_edit_text_silently(rem_hwnd, &parent);
+                }
+            } else if id == IDC_DI_REM_DIR && code == EN_CHANGE {
+                if DI_SYNCING.with(|f| f.get()) {
+                    return 0;
+                }
+                let rem_hwnd = lparam as HWND;
+                let dir_txt = get_window_text(rem_hwnd);
+                if !dir_txt.trim().is_empty() {
+                    let target = APP.with(|c| {
+                        let mut opt = c.borrow_mut();
+                        let a = opt.as_mut()?;
+                        let di = a.download_info.as_mut()?;
+                        di.user_edited_path = true;
+                        Some((di.save_edit, di.file_name.clone()))
+                    });
+                    if let Some((save_hwnd, fallback_name)) = target {
+                        let cur_save = get_window_text(save_hwnd);
+                        let updated = sync_save_path_with_dir(&cur_save, &fallback_name, &dir_txt);
+                        set_edit_text_silently(save_hwnd, &updated);
+                    }
+                }
+            } else if id == IDC_DI_CAT && code == CBN_SELCHANGE as usize {
+                let upd = APP.with(|c| {
+                    let mut opt = c.borrow_mut();
+                    let a = opt.as_mut()?;
+                    let di = a.download_info.as_mut()?;
+                    let idx = SendMessageW(di.cat_combo, CB_GETCURSEL, 0, 0) as usize;
+                    let cats = a.settings.all_categories();
+                    let cat = cats.get(idx)?;
+                    di.user_edited_cat = true;
+                    di.category = cat.clone();
+                    let dir = a.settings.dir_for_category(cat);
+                    let dir_str = dir.to_string_lossy().to_string();
+                    let save_str = sync_save_path_with_dir(
+                        &get_window_text(di.save_edit),
+                        &di.file_name,
+                        &dir_str,
+                    );
+                    Some((
+                        di.rem_dir_edit,
+                        dir_str,
+                        di.save_edit,
+                        save_str,
+                        di.rem_check,
+                        format!("Remember this path for \"{cat}\" category"),
+                    ))
+                });
+                if let Some((rem_h, dir_s, save_h, save_s, chk_h, chk_s)) = upd {
+                    set_edit_text_silently(rem_h, &dir_s);
+                    set_edit_text_silently(save_h, &save_s);
+                    set_window_text(chk_h, &chk_s);
+                }
             } else if id == IDC_DI_ADD_CAT {
                 if let Some(new_cat) = prompt_single_text(hwnd, "New Category", "Enter category name:", "") {
                     let trimmed = new_cat.trim().to_string();
@@ -370,6 +568,7 @@ unsafe extern "system" fn download_info_proc(
                                 a.sync_settings();
                             }
                             if let Some(di) = a.download_info.as_mut() {
+                                di.user_edited_cat = true;
                                 di.category = trimmed.clone();
                                 SendMessageW(di.cat_combo, CB_RESETCONTENT, 0, 0);
                                 let cats = a.settings.all_categories();
@@ -403,18 +602,21 @@ unsafe extern "system" fn download_info_proc(
                 }
                 picker = picker.set_file_name(&fname);
                 if let Some(path) = picker.save_file() {
-                    APP.with(|c| {
+                    let handles = APP.with(|c| {
                         let mut opt = c.borrow_mut();
-                        if let Some(di) = opt.as_mut().unwrap().download_info.as_mut() {
-                            set_window_text(di.save_edit, &path.to_string_lossy());
-                            if let Some(p) = path.parent() {
-                                set_window_text(di.rem_dir_edit, &p.to_string_lossy());
-                            }
-                            if let Some(n) = path.file_name() {
-                                di.file_name = n.to_string_lossy().to_string();
-                            }
+                        let di = opt.as_mut()?.download_info.as_mut()?;
+                        di.user_edited_path = true;
+                        if let Some(n) = path.file_name() {
+                            di.file_name = n.to_string_lossy().to_string();
                         }
+                        Some((di.save_edit, di.rem_dir_edit))
                     });
+                    if let Some((save_hwnd, rem_hwnd)) = handles {
+                        set_edit_text_silently(save_hwnd, &path.to_string_lossy());
+                        if let Some(p) = path.parent() {
+                            set_edit_text_silently(rem_hwnd, &p.to_string_lossy());
+                        }
+                    }
                 }
             } else if id == IDC_DI_PREVIEW {
                 APP.with(|c| {
@@ -629,5 +831,30 @@ unsafe extern "system" fn prompt_proc(
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_extract_parent_dir_and_sync_save_path() {
+        assert_eq!(
+            extract_parent_dir(r"D:\Games\HELLDIVERS.zip").as_deref(),
+            Some(r"D:\Games")
+        );
+        assert_eq!(
+            extract_parent_dir(r"D:\HELLDIVERS.zip").as_deref(),
+            Some(r"D:\")
+        );
+        assert_eq!(
+            sync_save_path_with_dir(r"G:\HELLDIVERS.zip", "fallback.zip", r"D:\"),
+            r"D:\HELLDIVERS.zip"
+        );
+        assert_eq!(
+            sync_save_path_with_dir("", "BigTest.zip", r"D:\Downloads"),
+            r"D:\Downloads\BigTest.zip"
+        );
     }
 }
