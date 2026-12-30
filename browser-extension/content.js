@@ -11,7 +11,329 @@
   let hideTimer = null;
   let rafPending = false;
 
+  let lastSocialSyncKey = "";
+
   const isYouTube = /(^|\.)youtube\.com$/i.test(location.hostname);
+  const socialPlatform = detectSocialPlatform(location.hostname);
+
+  function detectSocialPlatform(hostname) {
+    const h = (hostname || "").toLowerCase();
+    if (/(^|\.)(facebook\.com|fb\.watch)$/i.test(h)) return "facebook";
+    if (/(^|\.)instagram\.com$/i.test(h)) return "instagram";
+    if (/(^|\.)tiktok\.com$/i.test(h)) return "tiktok";
+    if (/(^|\.)(x\.com|twitter\.com)$/i.test(h)) return "x";
+    return null;
+  }
+
+  function cleanTextSnippet(txt, maxLen = 90) {
+    return (txt || "").replace(/\s+/g, " ").trim().slice(0, maxLen);
+  }
+
+  function cleanFacebookUrl(rawUrl) {
+    if (!rawUrl) return null;
+    try {
+      const u = new URL(rawUrl, location.href);
+      const h = u.hostname.toLowerCase();
+      if (!/(^|\.)(facebook\.com|fb\.watch)$/i.test(h)) return null;
+      const p = u.pathname || "";
+      if (/(^|\.)fb\.watch$/i.test(h)) {
+        if (p.length < 2) return null;
+        return `https://fb.watch${p}`;
+      }
+      const isMatch =
+        /^\/reel\/[A-Za-z0-9_-]+/i.test(p) ||
+        /^\/reels\/[A-Za-z0-9_-]+/i.test(p) ||
+        (/^\/watch\/?$/i.test(p) && u.searchParams.has("v")) ||
+        /^\/videos\/\d+/i.test(p) ||
+        /^\/[^/]+\/videos\/(?:[^/]+\/)?\d+/i.test(p) ||
+        /^\/share\/[rv]\/[A-Za-z0-9_-]+/i.test(p) ||
+        /^\/stories\/[^/]+\/[A-Za-z0-9_-]+/i.test(p) ||
+        /^\/[^/]+\/posts\/[A-Za-z0-9_-]+/i.test(p) ||
+        (/^\/permalink\.php$/i.test(p) && (u.searchParams.has("story_fbid") || u.searchParams.has("id")));
+      if (!isMatch) return null;
+
+      const out = new URL(`${u.origin}${p}`);
+      for (const k of ["v", "story_fbid", "id"]) {
+        const val = u.searchParams.get(k);
+        if (val) out.searchParams.set(k, val);
+      }
+      return out.href;
+    } catch {
+      return null;
+    }
+  }
+
+  function cleanInstagramUrl(rawUrl) {
+    if (!rawUrl) return null;
+    try {
+      const u = new URL(rawUrl, location.href);
+      if (!/(^|\.)instagram\.com$/i.test(u.hostname)) return null;
+      const p = u.pathname || "";
+      const m =
+        p.match(/^\/(?:reel|reels|p|tv)\/([A-Za-z0-9_-]+)/i) ||
+        p.match(/^\/stories\/[^/]+\/[A-Za-z0-9_-]+/i);
+      if (!m) return null;
+      return `${u.origin}${m[0]}`;
+    } catch {
+      return null;
+    }
+  }
+
+  function cleanTikTokUrl(rawUrl) {
+    if (!rawUrl) return null;
+    try {
+      const u = new URL(rawUrl, location.href);
+      if (!/(^|\.)tiktok\.com$/i.test(u.hostname)) return null;
+      const p = u.pathname || "";
+      const m =
+        p.match(/^\/@[^/]+\/video\/\d+/i) ||
+        p.match(/^\/t\/[A-Za-z0-9_-]+/i);
+      if (!m) return null;
+      return `${u.origin}${m[0]}`;
+    } catch {
+      return null;
+    }
+  }
+
+  function cleanXUrl(rawUrl) {
+    if (!rawUrl) return null;
+    try {
+      const u = new URL(rawUrl, location.href);
+      if (!/(^|\.)(x\.com|twitter\.com)$/i.test(u.hostname)) return null;
+      const p = u.pathname || "";
+      let m = p.match(/^\/([A-Za-z0-9_]+)\/status\/(\d+)/i);
+      if (m) return `https://x.com/${m[1]}/status/${m[2]}`;
+      m = p.match(/^\/i\/status\/(\d+)/i);
+      if (m) return `https://x.com/i/status/${m[1]}`;
+      m = p.match(/^\/i\/broadcasts\/([A-Za-z0-9_-]+)/i);
+      if (m) return `https://x.com/i/broadcasts/${m[1]}`;
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  function findMatchingLinkIn(container, cleaner, preferTimeLink = false) {
+    if (!container || typeof container.querySelectorAll !== "function") return null;
+    const links = Array.from(container.querySelectorAll("a[href]"));
+    if (preferTimeLink) {
+      for (const a of links) {
+        if (!a.querySelector("time")) continue;
+        const cleaned = cleaner(a.getAttribute("href") || a.href);
+        if (cleaned) return cleaned;
+      }
+    }
+    for (const a of links) {
+      const cleaned = cleaner(a.getAttribute("href") || a.href);
+      if (cleaned) return cleaned;
+    }
+    return null;
+  }
+
+  function resolveSocialUrlAndContainer(video, platform) {
+    let cleaner = null;
+    let preferredSelector = "";
+    let maxLevels = 16;
+    let preferTimeLink = false;
+
+    if (platform === "facebook") {
+      cleaner = cleanFacebookUrl;
+      preferredSelector = '[role="article"], [data-pagelet]';
+      maxLevels = 18;
+    } else if (platform === "instagram") {
+      cleaner = cleanInstagramUrl;
+      preferredSelector = "article";
+      maxLevels = 16;
+    } else if (platform === "tiktok") {
+      cleaner = cleanTikTokUrl;
+      preferredSelector = 'article, [data-e2e="recommend-list-item-container"], [class*="DivItemContainer"]';
+      maxLevels = 16;
+    } else if (platform === "x") {
+      cleaner = cleanXUrl;
+      preferredSelector = 'article[data-testid="tweet"]';
+      maxLevels = 16;
+      preferTimeLink = true;
+    } else {
+      return null;
+    }
+
+    if (video) {
+      let cur = video.parentElement;
+      // For X quoted tweets, check quoteTweet ancestor before the outer tweet article
+      if (platform === "x") {
+        let qCur = cur;
+        for (let i = 0; i < maxLevels && qCur; i++) {
+          if (qCur.matches && qCur.matches('[data-testid="quoteTweet"]')) {
+            const qUrl = findMatchingLinkIn(qCur, cleaner, true);
+            if (qUrl) return { url: qUrl, container: qCur };
+            break;
+          }
+          qCur = qCur.parentElement;
+        }
+      }
+
+      // First pass: preferred semantic containers
+      let pCur = cur;
+      for (let i = 0; i < maxLevels && pCur; i++) {
+        if (pCur.matches && pCur.matches(preferredSelector)) {
+          const found = findMatchingLinkIn(pCur, cleaner, preferTimeLink);
+          if (found) return { url: found, container: pCur };
+        }
+        pCur = pCur.parentElement;
+      }
+
+      // Second pass: any ancestor within maxLevels
+      let aCur = cur;
+      for (let i = 0; i < maxLevels && aCur; i++) {
+        const found = findMatchingLinkIn(aCur, cleaner, preferTimeLink);
+        if (found) return { url: found, container: aCur };
+        aCur = aCur.parentElement;
+      }
+    }
+
+    const fallback = cleaner(location.href);
+    if (fallback) return { url: fallback, container: null };
+    return null;
+  }
+
+  function extractSocialTitle(platform, container) {
+    const scope = container || document;
+    let raw = "";
+
+    if (platform === "facebook") {
+      const msg = scope.querySelector && scope.querySelector('[data-ad-preview="message"]');
+      if (msg && msg.textContent) raw = cleanTextSnippet(msg.textContent);
+      if (!raw && container) {
+        const hdr = container.querySelector("h2, h3, h4, strong");
+        if (hdr && hdr.textContent) raw = cleanTextSnippet(hdr.textContent);
+      }
+      if (!raw) {
+        raw = document.title
+          .replace(/^\(\d+\)\s*/, "")
+          .replace(/\s*\|\s*Facebook\s*$/i, "")
+          .replace(/\s*-\s*Facebook\s*$/i, "")
+          .trim();
+      }
+      return cleanTextSnippet(raw) || "Facebook Video";
+    }
+
+    if (platform === "instagram") {
+      const authorEl = scope.querySelector && scope.querySelector('header a[href^="/"]');
+      const author = authorEl ? cleanTextSnippet(authorEl.textContent, 32) : "";
+      const captionEl = scope.querySelector && scope.querySelector('h1, span[dir="auto"]');
+      const caption = captionEl ? cleanTextSnippet(captionEl.textContent, 60) : "";
+      if (author && caption && !caption.toLowerCase().includes(author.toLowerCase())) {
+        raw = `${author} - ${caption}`;
+      } else {
+        raw = caption || author;
+      }
+      if (!raw) {
+        raw = document.title
+          .replace(/\s*[•|]\s*Instagram.*$/i, "")
+          .replace(/\s+on Instagram:?.*$/i, "")
+          .trim();
+      }
+      return cleanTextSnippet(raw) || "Instagram Video";
+    }
+
+    if (platform === "tiktok") {
+      const descEl =
+        scope.querySelector &&
+        (scope.querySelector('[data-e2e="video-desc"]') || scope.querySelector('[data-e2e="browse-video-desc"]'));
+      const desc = descEl ? cleanTextSnippet(descEl.textContent, 65) : "";
+      const authorEl = scope.querySelector && scope.querySelector('[data-e2e="video-author-uniqueid"]');
+      const author = authorEl ? cleanTextSnippet(authorEl.textContent, 30) : "";
+      if (author && desc) raw = `${author} - ${desc}`;
+      else raw = desc || author;
+      if (!raw) {
+        raw = document.title.replace(/\s*\|\s*TikTok\s*$/i, "").trim();
+      }
+      return cleanTextSnippet(raw) || "TikTok Video";
+    }
+
+    if (platform === "x") {
+      const textEl = scope.querySelector && scope.querySelector('[data-testid="tweetText"]');
+      const tweetText = textEl ? cleanTextSnippet(textEl.textContent, 65) : "";
+      const userEl = scope.querySelector && scope.querySelector('[data-testid="User-Name"]');
+      const user = userEl ? cleanTextSnippet((userEl.textContent || "").split("@")[0], 30) : "";
+      if (user && tweetText) raw = `${user} - ${tweetText}`;
+      else raw = tweetText || user;
+      if (!raw) {
+        raw = document.title.replace(/\s*\/\s*(X|Twitter)\s*$/i, "").trim();
+      }
+      return cleanTextSnippet(raw) || "X Video";
+    }
+
+    return cleanTextSnippet(document.title) || "video";
+  }
+
+  function buildSocialModel(platform, watchUrl, title) {
+    const presets = [
+      { label: "Best", badge: "HD", ext: "mp4", height: null, audioOnly: false },
+      { label: "1080p", badge: "HD", ext: "mp4", height: 1080, audioOnly: false },
+      { label: "720p", badge: "HD", ext: "mp4", height: 720, audioOnly: false },
+      { label: "480p", badge: "", ext: "mp4", height: 480, audioOnly: false },
+      { label: "Audio", badge: "M4A", ext: "m4a", height: null, audioOnly: true },
+    ];
+    const items = presets.map((f) => ({
+      url: watchUrl,
+      format: f.ext.toUpperCase(),
+      label: f.label,
+      badge: f.badge,
+      size: 0,
+      ext: f.ext,
+      filename: f.audioOnly
+        ? sanitizeTitle(`${title} [Audio]`, f.ext)
+        : sanitizeTitle(`${title} [${f.label}]`, f.ext),
+      referrer: location.href,
+      yt_watch_url: watchUrl,
+      yt_height: f.audioOnly ? null : f.height,
+      yt_audio_only: f.audioOnly,
+      yt_itag: null,
+      content_length: null,
+    }));
+    const syncFormats = presets.map((f) => ({
+      label: f.label,
+      badge: f.badge,
+      ext: f.ext,
+      height: f.height,
+      fps: 30,
+      size: 0,
+      audioOnly: f.audioOnly,
+      itag: null,
+      directUrl: null,
+    }));
+    return {
+      isFormatList: true,
+      platform,
+      watchUrl,
+      title,
+      items,
+      syncPayload: {
+        videoId: watchUrl,
+        watchUrl,
+        title,
+        formats: syncFormats,
+      },
+    };
+  }
+
+  function resolveSocialMediaForVideo(video) {
+    if (!socialPlatform) return null;
+    const resolved = resolveSocialUrlAndContainer(video, socialPlatform);
+    if (!resolved || !resolved.url) return null;
+    const title = extractSocialTitle(socialPlatform, resolved.container);
+    return buildSocialModel(socialPlatform, resolved.url, title);
+  }
+
+  function isVideoVisible(v) {
+    if (!v || !v.isConnected) return false;
+    const r = v.getBoundingClientRect();
+    if (r.width < 160 || r.height < 120) return false;
+    const cs = window.getComputedStyle(v);
+    if (cs.visibility === "hidden" || cs.opacity === "0") return false;
+    return true;
+  }
 
   function formatSize(bytes) {
     if (!bytes || bytes <= 0) return "";
@@ -262,7 +584,7 @@
     const vid = currentYtVideoId();
     if (vid && ytMedia && ytMedia.videoId === vid && Array.isArray(ytMedia.formats) && ytMedia.formats.length > 0) {
       return {
-        isYouTubeList: true,
+        isFormatList: true,
         title: ytMedia.title || document.title.replace(/\s*-\s*YouTube$/i, "").trim(),
         items: ytMedia.formats.map((f) => ({
           url: f.directUrl || ytMedia.watchUrl,
@@ -284,6 +606,20 @@
       };
     }
 
+    if (socialPlatform) {
+      const socialModel = resolveSocialMediaForVideo(video);
+      if (socialModel) {
+        if (socialModel.watchUrl !== lastSocialSyncKey) {
+          lastSocialSyncKey = socialModel.watchUrl;
+          chrome.runtime.sendMessage({
+            type: "VELOCITY_SET_YT_MEDIA",
+            ytMedia: socialModel.syncPayload,
+          });
+        }
+        return socialModel;
+      }
+    }
+
     const items = [...mediaList];
     const direct = (video && (video.currentSrc || video.src)) || "";
     if (direct && (direct.startsWith("http://") || direct.startsWith("https://"))) {
@@ -301,7 +637,7 @@
       }
     }
     return {
-      isYouTubeList: false,
+      isFormatList: false,
       title: document.title.trim().slice(0, 60),
       items,
     };
@@ -419,16 +755,16 @@
       return;
     }
     const rect = activeVideo.getBoundingClientRect();
-    if (rect.width < 200 || rect.height < 120 || rect.bottom < 20 || rect.top > window.innerHeight - 20) {
+    if (rect.width < 160 || rect.height < 120 || rect.bottom < 20 || rect.top > window.innerHeight - 20) {
       wrap.style.display = "none";
       return;
     }
 
-    const showArrow = model.items.length > 1 || model.isYouTubeList;
+    const showArrow = model.items.length > 1 || model.isFormatList;
     arrowBtn.style.display = showArrow ? "inline-flex" : "none";
     arrowSep.style.display = showArrow ? "block" : "none";
 
-    if (model.isYouTubeList) {
+    if (model.isFormatList) {
       btnLabel.textContent = "Download this video";
     } else if (model.items.length === 1) {
       const sz = formatSize(model.items[0].size);
@@ -469,7 +805,7 @@
     e.stopPropagation();
     const model = effectiveMediaForVideo(activeVideo);
     if (model.items.length === 0) return;
-    if (model.isYouTubeList || model.items.length > 1) {
+    if (model.isFormatList || model.items.length > 1) {
       toggleMenu();
     } else {
       triggerDownload(model.items[0]);
@@ -496,7 +832,7 @@
   wrap.addEventListener("pointerleave", () => {
     if (menuOpen) return;
     hideTimer = setTimeout(() => {
-      if (!menuOpen && !isYouTube) wrap.style.display = "none";
+      if (!menuOpen && !isYouTube && !socialPlatform) wrap.style.display = "none";
     }, 1000);
   });
 
@@ -509,6 +845,7 @@
 
   function registerVideoSrc(video) {
     if (!video || isYouTube) return;
+    if (socialPlatform && resolveSocialMediaForVideo(video)) return;
     const candidates = new Set();
     if (video.currentSrc) candidates.add(video.currentSrc);
     if (video.src) candidates.add(video.src);
@@ -530,8 +867,9 @@
     const videos = Array.from(document.querySelectorAll("video"));
     for (const v of videos) {
       if (dismissedVideos.has(v)) continue;
+      if (!isVideoVisible(v)) continue;
       const r = v.getBoundingClientRect();
-      if (r.width >= 200 && r.height >= 120 && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) {
+      if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) {
         return v;
       }
     }
@@ -546,7 +884,7 @@
       registerVideoSrc(v);
       v.addEventListener("loadedmetadata", () => {
         registerVideoSrc(v);
-        if (!activeVideo) activeVideo = v;
+        if (!activeVideo && isVideoVisible(v)) activeVideo = v;
         schedulePosition();
       });
       v.addEventListener("play", () => {
@@ -557,10 +895,7 @@
     });
 
     if (!activeVideo || !activeVideo.isConnected) {
-      activeVideo = videos.find((v) => {
-        const r = v.getBoundingClientRect();
-        return !dismissedVideos.has(v) && r.width >= 200 && r.height >= 120;
-      }) || null;
+      activeVideo = videos.find((v) => !dismissedVideos.has(v) && isVideoVisible(v)) || null;
     }
     if (activeVideo) {
       schedulePosition();
@@ -612,7 +947,7 @@
       if (resp && Array.isArray(resp.media)) {
         mediaList = resp.media;
       }
-      if (resp && resp.ytMedia) {
+      if (isYouTube && resp && resp.ytMedia) {
         ytMedia = resp.ytMedia;
       }
       scanVideos();

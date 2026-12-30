@@ -7,7 +7,7 @@ Compact status snapshot for resuming work in a new chat with minimal tokens. Kee
 - **Latest Code Commit:** `907fd04` (Actions run `52707553476`, all unit tests + build passed)
 - **Release:** `https://github.com/Debjoymon/Velocity/releases/tag/v1.0.0` (`Velocity.exe` + `Velocity-Windows-x64.zip`)
 - **Latest Binary:** `dist/Velocity.exe` (`6,143,488` bytes, SHA-256 prefix `c8d9edf377b7`)
-- **Browser Extension:** MV3 **`v1.2.3`** (`browser-extension/`, 10 files), auto-extracted on launch to `%APPDATA%\Velocity\Velocity\config\browser-extension\`
+- **Browser Extension:** MV3 **`v1.2.4`** (`browser-extension/`, 10 files), auto-extracted on launch to `%APPDATA%\Velocity\Velocity\config\browser-extension\`
 - **Config & Tools:** `%APPDATA%\Velocity\Velocity\config\{settings.json, downloads.json, bin\{yt-dlp.exe, ffmpeg.exe}}`
 
 ## 2. Module Map
@@ -24,18 +24,18 @@ Compact status snapshot for resuming work in a new chat with minimal tokens. Kee
 - `src/ui/options_win.rs` — Exact IDM 6.43 9-tab Configuration dialog (`452×560`).
 - `src/ui/extra_wins.rs` — `Add URL`, `Complete`, `Scheduler`, `Extension Setup`, `Batch Links`, `Properties`, `Refresh Download Address`, `Global Speed Limiter`, `Auto-Updater`.
 - `src/ui/raster.rs` & `src/ui/win32_util.rs` — 4×-supersampled pastel icons, font/control/focus helpers.
-- `browser-extension/` — `manifest.json` (`v1.2.3`), `background.js` (cookies/referer/UA, sync pause, `skipDedup: true` on downloads/context menu, HTML MIME guard, offline cooldown, `webRequest` sniffer), `yt_probe.js` (Watch/Shorts resolutions), `content.js`/`content.css` (Shadow DOM video bar, no HTML link hijack), `popup.{html,js}`.
+- `browser-extension/` — `manifest.json` (`v1.2.4`), `background.js` (cookies/referer/UA, sync pause, `skipDedup: true` on downloads/context menu, HTML MIME guard, offline cooldown, `webRequest` sniffer), `yt_probe.js` (Watch/Shorts resolutions), `content.js`/`content.css` (Shadow DOM video bar for YouTube, Facebook, Instagram, TikTok & X, no HTML link hijack), `popup.{html,js}`.
 
 ## 3. Completed Features & Hardening
 - Native Win32 IDM 6.43 UI parity, all 9 Options tabs, 16/32-thread parallel + work-stealing engine.
-- Chrome/Edge MV3 extension (`v1.2.3`) + cookies/referer/UA + right-click menus + Batch Links + YouTube Watch/Shorts multi-resolution bar + auto `yt-dlp`/`FFmpeg`.
+- Chrome/Edge MV3 extension (`v1.2.4`) + cookies/referer/UA + right-click menus + Batch Links + YouTube Watch/Shorts & FB/IG/TikTok/X floating video bar + auto `yt-dlp`/`FFmpeg` (with Netscape cookiejar & platform labels).
 - System Tray (Close-to-Tray) + Single-Instance Lock + Windows Startup (`--onboot`) + screen-off download support (`SetThreadExecutionState`).
 - Refresh Download Address, Properties, Multi-Select, Search (`Ctrl+F`), Global Speed Limiter, Auto-Retry, token-free In-App Auto-Updater.
 - Hardened: `200 OK`/Range mismatch guard, atomic JSON writes, `Origin` allowlist, Chrome/Edge reliable extensions opener, save-path edit preservation, NTFS sparse files + `429` ramp-up/atomic worker retirement, HTTP/1.1 + 30s timeouts + `identity`, graceful exit flush, unique `.<id8>.vdm.part` paths, `restart_or_resume()` race fix, single-connection disk check, `yt-dlp` `%` escaping, edited URL metadata clear, `WM_NCDESTROY` cleanup, Scheduler stop pause, completion shutdown ordering, no HTML landing-page hijack, `skipDedup` fix.
 
 ## 4. Remaining Optional IDM Backlog
 1. Drag & Drop + Floating Drop Target.
-2. YouTube Playlist / Subtitles / FB-IG-TikTok-X floating bar / 1-click `yt-dlp` updater.
+2. YouTube Playlist / Subtitles / 1-click `yt-dlp` updater.
 3. Manual Batch Download (`Tasks → Add batch download` with `[01-50]` / `[a-z]` wildcards).
 4. Advanced multi-tab Scheduler & custom Queue ordering.
 5. Import URLs (`.txt` / `.ef2`).

@@ -138,6 +138,8 @@ pub fn open_download_info_window(
         RegisterClassExW(&wc);
 
         let is_yt = yt_watch_url.is_some();
+        let platform =
+            crate::engine::detect_media_platform(yt_watch_url.as_deref().unwrap_or(&url));
         let (font, icon_sm, file_name, category, cats, dir, save_as, rem_checked, ficon48) =
             APP.with(|c| {
                 let opt = c.borrow();
@@ -231,9 +233,9 @@ pub fn open_download_info_window(
             format_size(sz)
         } else if is_yt {
             if yt_audio_only {
-                "YouTube Audio".to_string()
+                format!("{platform} Audio")
             } else {
-                "YouTube Video".to_string()
+                format!("{platform} Video")
             }
         } else {
             "Fetching...".to_string()
@@ -270,7 +272,7 @@ pub fn open_download_info_window(
                 "Auto Best Quality".to_string()
             };
             let ptxt = format!(
-                "Source: YouTube\r\nResolution: {res_txt}\r\nURL: {}\r\nNote: Uses built-in yt-dlp + FFmpeg engine for HD audio/video merge.",
+                "Source: {platform}\r\nResolution: {res_txt}\r\nURL: {}\r\nNote: Uses built-in yt-dlp + FFmpeg engine for HD audio/video merge.",
                 yt_watch_url.as_deref().unwrap_or(&url)
             );
             set_window_text(preview_box, &ptxt);

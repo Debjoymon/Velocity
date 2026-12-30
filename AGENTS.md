@@ -2,7 +2,7 @@
 
 - **Language:** Always reply to the user in **Bengali (বাংলা)**. When the user asks a question or says not to code yet, answer directly before editing files.
 - **Token efficiency:** Keep replies concise and high-signal without sacrificing quality. Batch independent tool calls in parallel and read only needed line ranges instead of scanning the entire repo.
-- **Handoff workflow:** At the start of a new chat, read `PROJECT_HANDOFF.md` first instead of re-exploring the codebase. After any completed feature/fix release, update `PROJECT_HANDOFF.md` (keep it concise, under 80 lines, repo-relative with no personal usernames/paths or secrets since the repo is public).
+- **Handoff workflow:** At the start of a new chat, read `PROJECT_HANDOFF.md` first instead of re-exploring the codebase. After any completed feature, fix, build, or release, always update `PROJECT_HANDOFF.md` automatically without waiting for the user to ask (keep it concise, under 80 lines, repo-relative with no personal usernames/paths or secrets since the repo is public).
 
 ## Project & Build Rules
 - **Stack:** Pure-Rust native Windows Win32 ComCtl32 v6 + PerMonitorV2 ClearType GUI (`windows-sys 0.59`) paired with a Chrome/Edge MV3 browser extension (`browser-extension/`).

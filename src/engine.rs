@@ -2417,10 +2417,130 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(80)).await;
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
+
+    #[test]
+    fn test_detect_media_platform_and_youtube() {
+        assert_eq!(detect_media_platform("https://www.youtube.com/watch?v=abc"), "YouTube");
+        assert_eq!(detect_media_platform("https://youtu.be/abc"), "YouTube");
+        assert!(is_youtube_url("https://m.youtube.com/shorts/xyz"));
+        assert_eq!(detect_media_platform("https://www.facebook.com/reel/123"), "Facebook");
+        assert_eq!(detect_media_platform("https://fb.watch/abc123/"), "Facebook");
+        assert_eq!(detect_media_platform("https://www.instagram.com/reel/Cx123/"), "Instagram");
+        assert_eq!(detect_media_platform("https://www.tiktok.com/@user/video/12345"), "TikTok");
+        assert_eq!(detect_media_platform("https://x.com/user/status/999"), "X");
+        assert_eq!(detect_media_platform("https://twitter.com/user/status/999"), "X");
+        assert_eq!(detect_media_platform("https://example.com/video.mp4"), "Video");
+        assert!(!is_youtube_url("https://x.com/user/status/999"));
+        assert!(!is_youtube_url("not-a-url"));
+    }
+
+    #[test]
+    fn test_build_netscape_cookies_and_sanitization() {
+        let ig = build_netscape_cookies(
+            "https://www.instagram.com/reel/Cx123/",
+            "sessionid=abc\t123; ds_user_id=42\r\n; =ignored; empty=",
+        )
+        .unwrap();
+        assert!(ig.starts_with("# Netscape HTTP Cookie File\n"));
+        assert!(ig.contains(".instagram.com\tTRUE\t/\tTRUE\t0\tsessionid\tabc123\n"));
+        assert!(ig.contains(".instagram.com\tTRUE\t/\tTRUE\t0\tds_user_id\t42\n"));
+        assert!(!ig.contains("ignored"));
+
+        let x_ck = build_netscape_cookies(
+            "https://x.com/user/status/123",
+            "auth_token=tok123; ct0=csrf456",
+        )
+        .unwrap();
+        assert!(x_ck.contains(".x.com\tTRUE\t/\tTRUE\t0\tauth_token\ttok123\n"));
+        assert!(x_ck.contains(".twitter.com\tTRUE\t/\tTRUE\t0\tauth_token\ttok123\n"));
+        assert!(x_ck.contains(".x.com\tTRUE\t/\tTRUE\t0\tct0\tcsrf456\n"));
+        assert!(x_ck.contains(".twitter.com\tTRUE\t/\tTRUE\t0\tct0\tcsrf456\n"));
+
+        assert!(build_netscape_cookies("invalid-url", "a=b").is_none());
+        assert!(build_netscape_cookies("https://www.tiktok.com/@u/video/1", "   ; =x").is_none());
+    }
 }
 
 pub fn escape_ytdlp_output_path(path: &std::path::Path) -> String {
     path.to_string_lossy().replace('%', "%%")
+}
+
+pub fn detect_media_platform(url: &str) -> &'static str {
+    let host = match Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+    {
+        Some(h) => h,
+        None => return "Video",
+    };
+    let is_domain = |d: &str| host == d || host.ends_with(&format!(".{d}"));
+    if is_domain("youtube.com") || is_domain("youtu.be") {
+        "YouTube"
+    } else if is_domain("facebook.com") || is_domain("fb.watch") {
+        "Facebook"
+    } else if is_domain("instagram.com") {
+        "Instagram"
+    } else if is_domain("tiktok.com") {
+        "TikTok"
+    } else if is_domain("x.com") || is_domain("twitter.com") {
+        "X"
+    } else {
+        "Video"
+    }
+}
+
+pub fn is_youtube_url(url: &str) -> bool {
+    detect_media_platform(url) == "YouTube"
+}
+
+fn build_netscape_cookies(target_url: &str, cookie_header: &str) -> Option<String> {
+    let host = Url::parse(target_url).ok()?.host_str()?.to_ascii_lowercase();
+    let clean_host = host
+        .strip_prefix("www.")
+        .or_else(|| host.strip_prefix("m."))
+        .or_else(|| host.strip_prefix("web."))
+        .unwrap_or(&host);
+
+    let domains: Vec<String> = if host == "x.com"
+        || host.ends_with(".x.com")
+        || host == "twitter.com"
+        || host.ends_with(".twitter.com")
+    {
+        vec![".x.com".to_string(), ".twitter.com".to_string()]
+    } else {
+        vec![format!(".{clean_host}")]
+    };
+
+    let mut out = String::from("# Netscape HTTP Cookie File\n");
+    let mut count = 0usize;
+    for pair in cookie_header.split(';') {
+        let Some((raw_name, raw_val)) = pair.split_once('=') else {
+            continue;
+        };
+        let name = raw_name.replace(['\r', '\n', '\t'], "").trim().to_string();
+        let val = raw_val.replace(['\r', '\n', '\t'], "").trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        for domain in &domains {
+            out.push_str(&format!("{domain}\tTRUE\t/\tTRUE\t0\t{name}\t{val}\n"));
+            count += 1;
+        }
+    }
+
+    if count == 0 {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+struct TempCookieFile(PathBuf);
+
+impl Drop for TempCookieFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 fn parse_yt_progress_line(line: &str) -> Option<(u64, Option<u64>, f64, Option<u64>)> {
@@ -2469,12 +2589,17 @@ async fn run_ytdlp_download_job(
         }];
     };
 
-    set_stage("Preparing YouTube download engine...");
-    let yt_dlp_path = crate::storage::ensure_yt_dlp(&client).await?;
-
     let is_yt = item.yt_watch_url.is_some();
     let target_url = item.yt_watch_url.clone().unwrap_or_else(|| item.url.clone());
-    let need_ffmpeg = is_yt && !item.yt_audio_only && item.yt_height.unwrap_or(1080) > 360;
+    let platform = detect_media_platform(&target_url);
+    let is_youtube = is_youtube_url(&target_url);
+
+    set_stage(&format!("Preparing {platform} download engine..."));
+    let yt_dlp_path = crate::storage::ensure_yt_dlp(&client).await?;
+
+    let need_ffmpeg = is_yt
+        && ((item.yt_audio_only && !is_youtube)
+            || (!item.yt_audio_only && item.yt_height.unwrap_or(1080) > 360));
     let ffmpeg_dir = if need_ffmpeg {
         set_stage("Preparing FFmpeg for HD merge (first time only)...");
         crate::storage::ensure_ffmpeg(&client)
@@ -2490,7 +2615,11 @@ async fn run_ytdlp_download_job(
     }
 
     let fmt_sel = if item.yt_audio_only {
-        "bestaudio[ext=m4a]/bestaudio".to_string()
+        if is_youtube {
+            "bestaudio[ext=m4a]/bestaudio".to_string()
+        } else {
+            "bestaudio[ext=m4a]/bestaudio/best".to_string()
+        }
     } else if let Some(h) = item.yt_height {
         if h > 360 && ffmpeg_dir.is_some() {
             format!("bestvideo[height<={h}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<={h}]+bestaudio/best[height<={h}][ext=mp4]/best[height<={h}]/best")
@@ -2523,6 +2652,8 @@ async fn run_ytdlp_download_job(
 
     if !item.yt_audio_only && ffmpeg_dir.is_some() {
         cmd.arg("--merge-output-format").arg("mp4");
+    } else if item.yt_audio_only && !is_youtube && ffmpeg_dir.is_some() {
+        cmd.arg("--extract-audio").arg("--audio-format").arg("m4a");
     }
     if settings.connection.auto_retry_enabled {
         let r = settings.connection.auto_retry_max_attempts.max(1).to_string();
@@ -2564,9 +2695,21 @@ async fn run_ytdlp_download_job(
             cmd.arg("--add-header").arg(format!("Referer: {}", rf.trim()));
         }
     }
+    let mut _temp_cookie_file: Option<TempCookieFile> = None;
     if let Some(ref ck) = item.cookies {
-        if !ck.trim().is_empty() && !is_yt {
-            cmd.arg("--add-header").arg(format!("Cookie: {}", ck.trim()));
+        if !ck.trim().is_empty() {
+            if is_yt && !is_youtube {
+                if let Some(netscape) = build_netscape_cookies(&target_url, ck) {
+                    let ck_path =
+                        std::env::temp_dir().join(format!("vel_ck_{}.txt", item.id.simple()));
+                    if std::fs::write(&ck_path, netscape).is_ok() {
+                        cmd.arg("--cookies").arg(&ck_path);
+                        _temp_cookie_file = Some(TempCookieFile(ck_path));
+                    }
+                }
+            } else if !is_yt {
+                cmd.arg("--add-header").arg(format!("Cookie: {}", ck.trim()));
+            }
         }
     }
     if let Some(proxy_url) = build_ytdlp_proxy_url(&settings) {
@@ -2697,7 +2840,7 @@ async fn run_ytdlp_download_job(
         .map_err(|e| format!("yt-dlp wait error: {e}"))?;
     if !status.success() {
         return Err(if last_err.is_empty() {
-            format!("YouTube download failed (exit {})", status)
+            format!("{platform} download failed (exit {})", status)
         } else {
             last_err
         });
