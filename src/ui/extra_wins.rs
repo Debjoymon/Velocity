@@ -1864,7 +1864,7 @@ pub fn open_speed_limiter_window(_owner: HWND) {
         });
 
         let w = 416;
-        let h = 212;
+        let h = 232;
         let (x, y) = center_rect(w, h);
         let hwnd = CreateWindowExW(
             0,

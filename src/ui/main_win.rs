@@ -859,9 +859,12 @@ unsafe extern "system" fn flat_close_proc(
 }
 
 pub fn refresh_main_list() {
-    let (lv, tb, new_rows, prev_rows) = APP.with(|cell| {
+    let payload = APP.with(|cell| {
         let mut opt = cell.borrow_mut();
-        let app = opt.as_mut().unwrap();
+        let app = opt.as_mut()?;
+        if app.list_hwnd.is_null() {
+            return None;
+        }
         let ids = app.sorted_filtered_ids();
         let mut rows: Vec<(Uuid, [String; 8], i32, i32)> = Vec::with_capacity(ids.len());
         for id in &ids {
@@ -899,11 +902,16 @@ pub fn refresh_main_list() {
         }
         let prev = std::mem::replace(&mut app.last_list_rows, rows.clone());
         app.displayed_ids = ids;
-        (app.list_hwnd, app.toolbar_hwnd, rows, prev)
+        Some((app.list_hwnd, app.toolbar_hwnd, rows, prev))
     });
+    let Some((lv, tb, new_rows, prev_rows)) = payload else {
+        return;
+    };
 
     unsafe {
-        let same_shape = prev_rows.len() == new_rows.len()
+        let actual_count = SendMessageW(lv, LVM_GETITEMCOUNT, 0, 0).max(0) as usize;
+        let same_shape = actual_count == prev_rows.len()
+            && prev_rows.len() == new_rows.len()
             && prev_rows
                 .iter()
                 .zip(new_rows.iter())
