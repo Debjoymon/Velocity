@@ -1,5 +1,5 @@
 use crate::bridge::{BatchCaptureRequest, CaptureRequest};
-use crate::model::{detect_category, format_size, DownloadStatus};
+use crate::model::{detect_category, format_size};
 use crate::storage::{
     extension_dir, is_extension_installed_in_browser, open_browser_extensions_page, open_file,
     open_folder, sync_embedded_extension,

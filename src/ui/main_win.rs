@@ -783,7 +783,7 @@ pub fn refresh_speed_limiter_ui() {
     unsafe {
         if !menu.is_null() {
             let flags = MF_BYCOMMAND | if en { MF_CHECKED } else { MF_UNCHECKED };
-            CheckMenuItem(menu, ID_DL_SL_TOGGLE, flags);
+            CheckMenuItem(menu, ID_DL_SL_TOGGLE as u32, flags);
         }
         if !badge.is_null() {
             let txt = if en {
