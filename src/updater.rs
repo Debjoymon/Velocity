@@ -277,9 +277,11 @@ pub async fn check_github_update(
             .map_err(|e| format!("Network error contacting GitHub: {e}"))?;
         last_status = resp.status().as_u16();
         if resp.status().is_success() {
-            let rel: GhRelease = resp
-                .json()
+            let body = resp
+                .text()
                 .await
+                .map_err(|e| format!("Failed reading GitHub release response: {e}"))?;
+            let rel: GhRelease = serde_json::from_str(&body)
                 .map_err(|e| format!("Invalid GitHub release JSON: {e}"))?;
             chosen = Some(rel);
             break;
