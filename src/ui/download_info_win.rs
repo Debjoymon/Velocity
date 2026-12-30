@@ -81,6 +81,20 @@ pub fn sync_save_path_with_dir(current_save: &str, fallback_name: &str, new_dir:
     }
 }
 
+pub fn resolve_edited_url_metadata(
+    orig_url: &str,
+    edited_url: &str,
+    final_url: Option<String>,
+    content_length: Option<u64>,
+    resume_capable: bool,
+) -> (Option<String>, Option<u64>, bool) {
+    if edited_url.trim() == orig_url.trim() {
+        (final_url, content_length, resume_capable)
+    } else {
+        (None, None, false)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn open_download_info_window(
     owner: HWND,
@@ -647,6 +661,13 @@ unsafe extern "system" fn download_info_proc(
                         a.sync_settings();
                     }
                     let url = get_window_text(di.url_edit);
+                    let (final_url, content_length, resume_capable) = resolve_edited_url_metadata(
+                        &di.url,
+                        &url,
+                        di.final_url,
+                        di.content_length,
+                        di.resume_capable,
+                    );
                     let save_path = PathBuf::from(get_window_text(di.save_edit));
                     let fname = save_path
                         .file_name()
@@ -656,13 +677,13 @@ unsafe extern "system" fn download_info_proc(
                     let desc = get_window_text(di.desc_edit);
                     let item = a.create_download_item(
                         url,
-                        di.final_url,
+                        final_url,
                         fname,
                         save_path,
                         di.category,
                         desc,
-                        di.content_length,
-                        di.resume_capable,
+                        content_length,
+                        resume_capable,
                         di.referer,
                         di.user_agent,
                         di.cookies,
@@ -856,5 +877,28 @@ mod tests {
             sync_save_path_with_dir("", "BigTest.zip", r"D:\Downloads"),
             r"D:\Downloads\BigTest.zip"
         );
+    }
+
+    #[test]
+    fn test_resolve_edited_url_metadata() {
+        let same = resolve_edited_url_metadata(
+            "https://a.example/file.zip",
+            "  https://a.example/file.zip  ",
+            Some("https://cdn.example/file.zip".to_string()),
+            Some(12345),
+            true,
+        );
+        assert_eq!(same.0.as_deref(), Some("https://cdn.example/file.zip"));
+        assert_eq!(same.1, Some(12345));
+        assert!(same.2);
+
+        let edited = resolve_edited_url_metadata(
+            "https://a.example/file.zip",
+            "https://b.example/new.zip",
+            Some("https://cdn.example/file.zip".to_string()),
+            Some(12345),
+            true,
+        );
+        assert_eq!(edited, (None, None, false));
     }
 }

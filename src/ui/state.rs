@@ -328,6 +328,7 @@ pub struct NativeApp {
 
     pub last_save: Instant,
     pub last_sched_check: Instant,
+    pub last_sched_stop_hm: String,
     pub dirty: bool,
     pub last_list_rows: Vec<(Uuid, [String; 8], i32, i32)>,
     pub force_exit: bool,
@@ -449,6 +450,7 @@ impl NativeApp {
             complete_wins: HashMap::new(),
             last_save: Instant::now(),
             last_sched_check: Instant::now(),
+            last_sched_stop_hm: String::new(),
             dirty: false,
             last_list_rows: Vec::new(),
             force_exit: false,
@@ -603,7 +605,9 @@ impl NativeApp {
                 item.resume_capable = snap.resume_capable;
                 item.transfer_rate_bps = snap.transfer_rate_bps;
                 item.eta_secs = snap.eta_secs;
-                if !snap.segments.is_empty() {
+                if snap.reset_segments {
+                    item.segments.clear();
+                } else if !snap.segments.is_empty() {
                     item.segments = snap.segments;
                 }
                 if let Some(fp) = snap.final_path {
@@ -630,7 +634,24 @@ impl NativeApp {
                 self.active_queues.insert("Main Download Queue".into());
             }
             if self.settings.scheduler.stop_enabled && now_hm == self.settings.scheduler.stop_time {
-                self.active_queues.remove("Main Download Queue");
+                if self.last_sched_stop_hm != now_hm {
+                    self.last_sched_stop_hm = now_hm.clone();
+                    self.active_queues.remove("Main Download Queue");
+                    let to_pause: Vec<Uuid> = self
+                        .downloads
+                        .iter()
+                        .filter(|d| {
+                            d.queue_name.as_deref() == Some("Main Download Queue")
+                                && d.status.is_active()
+                        })
+                        .map(|d| d.id)
+                        .collect();
+                    for id in to_pause {
+                        self.manager.pause(id);
+                    }
+                }
+            } else if now_hm != self.settings.scheduler.stop_time {
+                self.last_sched_stop_hm.clear();
             }
             self.pump_queues();
         }
@@ -640,19 +661,6 @@ impl NativeApp {
             save_settings(&self.settings);
             self.last_save = Instant::now();
             self.dirty = false;
-        }
-
-        // Execute immediate side effects for completed files (open file/folder/power action)
-        for (_, opts, path) in &completed_actions {
-            if opts.open_file {
-                open_file(path);
-            }
-            if opts.open_folder {
-                open_folder(path);
-            }
-            if opts.shutdown_mode != ShutdownMode::None {
-                run_completion_power_action(opts.shutdown_mode);
-            }
         }
 
         changed |= !completed_actions.is_empty();
@@ -694,8 +702,10 @@ impl NativeApp {
         cookies: Option<String>,
         start_now: bool,
     ) -> bool {
-        self.manager.pause(id);
-        let updated = if let Some(item) = self.downloads.iter_mut().find(|d| d.id == id) {
+        if !start_now {
+            self.manager.pause(id);
+        }
+        let restart_clone = if let Some(item) = self.downloads.iter_mut().find(|d| d.id == id) {
             item.url = new_url;
             item.final_url = None;
             if let Some(r) = referer.filter(|s| !s.trim().is_empty()) {
@@ -710,20 +720,26 @@ impl NativeApp {
             if item.total_size.is_some() && !item.segments.is_empty() && item.part_path().exists() {
                 item.resume_capable = true;
             }
-            item.status = DownloadStatus::Paused;
+            item.status = if start_now {
+                DownloadStatus::Connecting
+            } else {
+                DownloadStatus::Paused
+            };
             item.last_try = Local::now();
+            Some(item.clone())
+        } else {
+            None
+        };
+        if let Some(clone) = restart_clone {
+            self.dirty = true;
+            if start_now {
+                self.manager.restart_or_resume(clone, self.settings.clone(), false);
+            }
+            self.save_all();
             true
         } else {
             false
-        };
-        if updated {
-            self.dirty = true;
-            if start_now {
-                self.start_or_resume_id(id, false);
-            }
-            self.save_all();
         }
-        updated
     }
 
     pub fn sorted_filtered_ids(&self) -> Vec<Uuid> {

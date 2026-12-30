@@ -1,7 +1,7 @@
-use crate::model::{format_eta, format_rate, format_size, DownloadStatus};
+use crate::model::{format_eta, format_rate, format_size, DownloadStatus, ShutdownMode};
 use crate::storage::{
-    is_extension_installed_in_browser, open_file, open_folder, play_wav_sound, run_virus_scanner,
-    set_prevent_system_sleep,
+    is_extension_installed_in_browser, open_file, open_folder, play_wav_sound,
+    run_completion_power_action, run_virus_scanner, set_prevent_system_sleep,
 };
 use crate::ui::download_info_win::{open_download_info_window, update_download_info_probe};
 use crate::ui::extra_wins::{
@@ -1302,13 +1302,12 @@ fn dispatch_command(hwnd: HWND, cmd_id: usize) {
                     let mut started = Vec::new();
                     for id in sel {
                         if let Some(item) = app.downloads.iter_mut().find(|d| d.id == id) {
-                            let _ = std::fs::remove_file(item.part_path());
                             item.downloaded = 0;
                             item.segments.clear();
                             item.status = DownloadStatus::Connecting;
                             item.last_try = chrono::Local::now();
                             let clone = item.clone();
-                            app.manager.start_or_resume(clone, app.settings.clone());
+                            app.manager.restart_or_resume(clone, app.settings.clone(), true);
                             started.push(id);
                         }
                     }
@@ -1793,6 +1792,10 @@ unsafe extern "system" fn main_wnd_proc(
                         play_wav_sound(&app.settings.sounds.download_complete.file_path);
                     }
                     run_virus_scanner(&app.settings, &path);
+                    app.save_all();
+                    if opts.shutdown_mode != ShutdownMode::None {
+                        app.prevent_sleep_active = false;
+                    }
                     (
                         pw_h,
                         opts.show_complete_dialog && app.settings.downloads.show_complete_dialog,
@@ -1801,8 +1804,18 @@ unsafe extern "system" fn main_wnd_proc(
                 if let Some(h) = closed_pw {
                     windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(h);
                 }
-                if show_comp {
+                if opts.open_file {
+                    open_file(&path);
+                }
+                if opts.open_folder {
+                    open_folder(&path);
+                }
+                if show_comp && opts.shutdown_mode == ShutdownMode::None {
                     open_complete_window(hwnd, id);
+                }
+                if opts.shutdown_mode != ShutdownMode::None {
+                    set_prevent_system_sleep(false);
+                    run_completion_power_action(opts.shutdown_mode);
                 }
                 if opts.exit_app {
                     APP.with(|cell| {

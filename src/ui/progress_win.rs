@@ -29,7 +29,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_PUSHBUTTON,
     CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST, EN_CHANGE, ES_AUTOHSCROLL,
     GWLP_USERDATA, ICON_SMALL, IDC_ARROW, SWP_NOMOVE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
-    WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_NOTIFY, WM_PAINT, WM_SETICON,
+    WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_NCDESTROY, WM_NOTIFY, WM_PAINT,
+    WM_SETICON,
     WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_SYSMENU, WS_VISIBLE,
 };
 
@@ -607,13 +608,13 @@ unsafe extern "system" fn segbar_proc(
             EndPaint(hwnd, &ps);
             0
         }
-        WM_CLOSE => {
+        WM_NCDESTROY => {
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Uuid;
             if !ptr.is_null() {
                 drop(Box::from_raw(ptr));
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             }
-            0
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
@@ -803,6 +804,10 @@ unsafe extern "system" fn progress_proc(
             0
         }
         WM_CLOSE => {
+            DestroyWindow(hwnd);
+            0
+        }
+        WM_NCDESTROY => {
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Uuid;
             if !ptr.is_null() {
                 let id = *Box::from_raw(ptr);
@@ -813,8 +818,7 @@ unsafe extern "system" fn progress_proc(
                     }
                 });
             }
-            DestroyWindow(hwnd);
-            0
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }

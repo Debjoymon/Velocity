@@ -74,6 +74,7 @@ pub struct LiveSnapshot {
     pub final_path: Option<PathBuf>,
     pub completed_now: bool,
     pub quota_delta_bytes: u64,
+    pub reset_segments: bool,
 }
 
 struct ActiveTask {
@@ -156,6 +157,7 @@ impl DownloadManager {
             let snapshot_clone = snap.clone();
             snap.completed_now = false;
             snap.quota_delta_bytes = 0;
+            snap.reset_segments = false;
             drop(snap);
             out.push((*id, snapshot_clone, is_fin));
             if is_fin {
@@ -172,7 +174,32 @@ impl DownloadManager {
         if self.is_running(item.id) {
             return;
         }
+        self.spawn_download_task(item, settings, None, false);
+    }
 
+    pub fn restart_or_resume(&self, item: DownloadItem, settings: AppSettings, reset_part: bool) {
+        let prev_opt = {
+            let mut map = self.tasks.lock().unwrap();
+            map.remove(&item.id)
+        };
+        if let Some(ref prev) = prev_opt {
+            let sig = if reset_part {
+                ControlSignal::Cancel
+            } else {
+                ControlSignal::Pause
+            };
+            let _ = prev.control_tx.send(sig);
+        }
+        self.spawn_download_task(item, settings, prev_opt, reset_part);
+    }
+
+    fn spawn_download_task(
+        &self,
+        mut item: DownloadItem,
+        settings: AppSettings,
+        prev_opt: Option<ActiveTask>,
+        reset_part: bool,
+    ) {
         let (control_tx, control_rx) = watch::channel(ControlSignal::Run);
         let init_limit = if item.speed_limit.enabled {
             item.speed_limit.max_kb_per_sec
@@ -183,15 +210,16 @@ impl DownloadManager {
         let finished = Arc::new(AtomicBool::new(false));
         let snapshot = Arc::new(Mutex::new(LiveSnapshot {
             status: DownloadStatus::Connecting,
-            downloaded: item.downloaded,
+            downloaded: if reset_part { 0 } else { item.downloaded },
             total_size: item.total_size,
             resume_capable: item.resume_capable,
             transfer_rate_bps: 0.0,
             eta_secs: None,
-            segments: item.segments.clone(),
+            segments: if reset_part { Vec::new() } else { item.segments.clone() },
             final_path: None,
             completed_now: false,
             quota_delta_bytes: 0,
+            reset_segments: reset_part,
         }));
 
         {
@@ -209,6 +237,34 @@ impl DownloadManager {
 
         let global_throttle = self.global_throttle.clone();
         self.runtime.spawn(async move {
+            if let Some(prev) = prev_opt {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !prev.finished.load(Ordering::Acquire) && Instant::now() < deadline {
+                    if *control_rx.borrow() != ControlSignal::Run {
+                        let mut snap = snapshot.lock().unwrap();
+                        snap.status = DownloadStatus::Paused;
+                        snap.transfer_rate_bps = 0.0;
+                        snap.eta_secs = None;
+                        finished.store(true, Ordering::Release);
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                if !reset_part {
+                    let prev_snap = prev.snapshot.lock().unwrap();
+                    if !prev_snap.segments.is_empty() && prev_snap.downloaded >= item.downloaded {
+                        item.segments = prev_snap.segments.clone();
+                        item.downloaded = prev_snap.downloaded;
+                    }
+                }
+            }
+            if reset_part {
+                let _ = std::fs::remove_file(item.part_path());
+                let _ = std::fs::remove_file(item.legacy_part_path());
+                item.downloaded = 0;
+                item.segments.clear();
+            }
+
             let res = run_download_job(
                 item,
                 settings,
@@ -227,7 +283,7 @@ impl DownloadManager {
                     snap.eta_secs = None;
                 }
             }
-            finished.store(true, Ordering::Relaxed);
+            finished.store(true, Ordering::Release);
         });
     }
 }
@@ -1065,6 +1121,9 @@ async fn run_download_job(
             None if existing_part_len > 0 => existing_part_len,
             _ => 0,
         };
+        if let Some(sz) = total_size {
+            check_free_disk_space(&part_path, sz.saturating_sub(downloaded))?;
+        }
 
         {
             let mut snap = snapshot.lock().unwrap();
@@ -1117,7 +1176,11 @@ async fn run_download_job(
                     let _ = std::fs::remove_file(&part_path);
                     let mut snap = snapshot.lock().unwrap();
                     snap.status = DownloadStatus::Paused;
+                    snap.downloaded = 0;
+                    snap.segments.clear();
+                    snap.reset_segments = true;
                     snap.transfer_rate_bps = 0.0;
+                    snap.eta_secs = None;
                     return Ok(());
                 }
 
@@ -1195,6 +1258,9 @@ async fn run_download_job(
 
                 if total_size.is_none() {
                     total_size = resp.content_length().map(|cl| downloaded + cl);
+                    if let Some(sz) = total_size {
+                        check_free_disk_space(&part_path, sz.saturating_sub(downloaded))?;
+                    }
                     let mut snap = snapshot.lock().unwrap();
                     snap.total_size = total_size;
                     if let (Some(sz), Some(seg)) = (total_size, snap.segments.first_mut()) {
@@ -1257,7 +1323,13 @@ async fn run_download_job(
                                 attempt = 0;
                             }
                             tokio::task::block_in_place(|| write_at_offset(&file, downloaded, &chunk))
-                                .map_err(|e| format!("Disk write error: {e}"))?;
+                                .map_err(|e| {
+                                    if e.raw_os_error() == Some(112) {
+                                        format!("Not enough space on {}", drive_or_dir_label(&part_path))
+                                    } else {
+                                        format!("Disk write error: {e}")
+                                    }
+                                })?;
                             downloaded += len;
                             session_bytes.fetch_add(len, Ordering::Relaxed);
                             throttle.consume(len).await;
@@ -1435,6 +1507,7 @@ async fn run_download_job(
         let url_c = target_url.clone();
         let headers_c = headers.clone();
         let file_c = file.clone();
+        let part_path_c = part_path.clone();
         let segs_c = segs_shared.clone();
         let assigned_c = assigned.clone();
         let ctrl_c = control_rx.clone();
@@ -1456,12 +1529,19 @@ async fn run_download_job(
                 while Instant::now() < deadline {
                     if *ctrl_c.borrow() != ControlSignal::Run || err_c.lock().unwrap().is_some() {
                         if !already_retired {
-                            live_c.fetch_sub(1, Ordering::Relaxed);
+                            live_c.fetch_sub(1, Ordering::AcqRel);
                         }
                         return;
                     }
-                    if worker_id >= cap_c.load(Ordering::Relaxed) && try_retire_worker(&live_c) {
-                        return;
+                    if worker_id >= cap_c.load(Ordering::Relaxed) {
+                        let retired = {
+                            let _segs = segs_c.lock().unwrap();
+                            let _asg = assigned_c.lock().unwrap();
+                            try_retire_worker(&live_c)
+                        };
+                        if retired {
+                            return;
+                        }
                     }
                     let rem = deadline.saturating_duration_since(Instant::now());
                     tokio::time::sleep(rem.min(Duration::from_millis(50))).await;
@@ -1478,11 +1558,20 @@ async fn run_download_job(
                 if quota_enabled && initial_quota_used + sess_c.load(Ordering::Relaxed) >= quota_limit_bytes {
                     break;
                 }
-                if live_c.load(Ordering::Relaxed) > cap_c.load(Ordering::Relaxed)
-                    && try_retire_worker(&live_c)
-                {
-                    already_retired = true;
-                    break;
+                if live_c.load(Ordering::Relaxed) > cap_c.load(Ordering::Relaxed) {
+                    let retired = {
+                        let _segs = segs_c.lock().unwrap();
+                        let _asg = assigned_c.lock().unwrap();
+                        if live_c.load(Ordering::Relaxed) > cap_c.load(Ordering::Relaxed) {
+                            try_retire_worker(&live_c)
+                        } else {
+                            false
+                        }
+                    };
+                    if retired {
+                        already_retired = true;
+                        break;
+                    }
                 }
 
                 // Pick next unassigned incomplete segment, or dynamically steal half of the biggest active one
@@ -1507,6 +1596,10 @@ async fn run_download_job(
                             pick = Some(stolen_idx);
                         }
                     }
+                    if pick.is_none() {
+                        live_c.fetch_sub(1, Ordering::AcqRel);
+                        already_retired = true;
+                    }
                     pick
                 };
 
@@ -1521,7 +1614,9 @@ async fn run_download_job(
                     &url_c,
                     &headers_c,
                     &file_c,
+                    &part_path_c,
                     &segs_c,
+                    &assigned_c,
                     &ctrl_c,
                     &throttle_c,
                     &global_throttle_c,
@@ -1540,16 +1635,7 @@ async fn run_download_job(
                 match res {
                     Ok(SegmentOutcome::Done) => {}
                     Ok(SegmentOutcome::RateLimited) => {
-                        let mut segs = segs_c.lock().unwrap();
-                        let mut asg = assigned_c.lock().unwrap();
-                        if idx < asg.len() {
-                            asg[idx] = false;
-                        }
-                        if let Some(s) = segs.get_mut(idx) {
-                            if !s.is_complete() {
-                                s.info = "Queued (server limit)".to_string();
-                            }
-                        }
+                        // Segment was already returned to assigned[idx] = false atomically inside download_segment
                         already_retired = true;
                         break;
                     }
@@ -1567,7 +1653,7 @@ async fn run_download_job(
                 }
             }
             if !already_retired {
-                live_c.fetch_sub(1, Ordering::Relaxed);
+                live_c.fetch_sub(1, Ordering::AcqRel);
             }
         });
         handles.push(h);
@@ -1630,9 +1716,11 @@ async fn run_download_job(
         let _ = std::fs::remove_file(&part_path);
         let mut snap = snapshot.lock().unwrap();
         snap.status = DownloadStatus::Paused;
+        snap.downloaded = 0;
+        snap.segments.clear();
+        snap.reset_segments = true;
         snap.transfer_rate_bps = 0.0;
         snap.eta_secs = None;
-        snap.segments = final_segs;
         return Ok(());
     }
 
@@ -1700,6 +1788,14 @@ async fn run_download_job(
             .collect();
         snap.final_path = Some(final_path);
         snap.completed_now = true;
+    } else {
+        let _ = file.sync_data();
+        let mut snap = snapshot.lock().unwrap();
+        snap.status = DownloadStatus::Error("Download ended incomplete — click Resume to continue".to_string());
+        snap.downloaded = final_dl;
+        snap.transfer_rate_bps = 0.0;
+        snap.eta_secs = None;
+        snap.segments = final_segs;
     }
 
     Ok(())
@@ -1713,7 +1809,9 @@ async fn download_segment(
     url_str: &str,
     base_headers: &HeaderMap,
     file: &Arc<File>,
+    part_path: &std::path::Path,
     segs_shared: &Arc<Mutex<Vec<SegmentProgress>>>,
+    assigned: &Arc<Mutex<Vec<bool>>>,
     control_rx: &watch::Receiver<ControlSignal>,
     throttle: &SharedThrottle,
     global_throttle: &SharedThrottle,
@@ -1796,7 +1894,24 @@ async fn download_segment(
             let receiving = active_receiving.load(Ordering::Relaxed);
             if receiving > 0 || worker_id > 0 {
                 max_allowed_workers.fetch_min(receiving.max(1), Ordering::Relaxed);
-                if try_retire_worker(live_workers) {
+                let retired = {
+                    let mut segs = segs_shared.lock().unwrap();
+                    let mut asg = assigned.lock().unwrap();
+                    if try_retire_worker(live_workers) {
+                        if idx < asg.len() {
+                            asg[idx] = false;
+                        }
+                        if let Some(s) = segs.get_mut(idx) {
+                            if !s.is_complete() {
+                                s.info = "Queued (server limit)".to_string();
+                            }
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if retired {
                     return Ok(SegmentOutcome::RateLimited);
                 }
             }
@@ -1885,7 +2000,13 @@ async fn download_segment(
                         attempt = 0;
                     }
                     tokio::task::block_in_place(|| write_at_offset(file, cursor, slice))
-                        .map_err(|e| format!("Disk write error: {e}"))?;
+                        .map_err(|e| {
+                            if e.raw_os_error() == Some(112) {
+                                format!("Not enough space on {}", drive_or_dir_label(part_path))
+                            } else {
+                                format!("Disk write error: {e}")
+                            }
+                        })?;
                     cursor += take_len;
                     session_bytes.fetch_add(take_len, Ordering::Relaxed);
 
@@ -2239,6 +2360,67 @@ mod tests {
         );
         assert!(build_download_client(&s).is_ok());
     }
+
+    #[test]
+    fn test_escape_ytdlp_output_path() {
+        let p = std::path::Path::new(r"D:\Videos\100% Working [1080p].mp4");
+        assert_eq!(
+            escape_ytdlp_output_path(p),
+            r"D:\Videos\100%% Working [1080p].mp4"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_restart_or_resume_replaces_active_task() {
+        let handle = tokio::runtime::Handle::current();
+        let mgr = DownloadManager::new(handle);
+        let id = Uuid::new_v4();
+        let tmp_dir = std::env::temp_dir().join(format!("vel_restart_test_{}", id.simple()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let save_path = tmp_dir.join("test.bin");
+        let item = DownloadItem {
+            id,
+            url: "http://127.0.0.1:1/never".to_string(),
+            final_url: None,
+            file_name: "test.bin".to_string(),
+            save_path,
+            category: "General".to_string(),
+            description: String::new(),
+            total_size: None,
+            downloaded: 0,
+            status: DownloadStatus::Connecting,
+            resume_capable: false,
+            transfer_rate_bps: 0.0,
+            eta_secs: None,
+            last_try: Local::now(),
+            queue_name: None,
+            segments: Vec::new(),
+            speed_limit: crate::model::SpeedLimitConfig::default(),
+            completion_opts: crate::model::CompletionOptions::default(),
+            referer: None,
+            user_agent: None,
+            cookies: None,
+            auth_user: None,
+            auth_pass: None,
+            yt_watch_url: None,
+            yt_height: None,
+            yt_audio_only: false,
+            yt_itag: None,
+        };
+        let mut settings = AppSettings::default();
+        settings.connection.auto_retry_enabled = false;
+        mgr.start_or_resume(item.clone(), settings.clone());
+        assert!(mgr.is_running(id));
+        mgr.restart_or_resume(item.clone(), settings, true);
+        assert!(mgr.is_running(id));
+        mgr.cancel(id);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+}
+
+pub fn escape_ytdlp_output_path(path: &std::path::Path) -> String {
+    path.to_string_lossy().replace('%', "%%")
 }
 
 fn parse_yt_progress_line(line: &str) -> Option<(u64, Option<u64>, f64, Option<u64>)> {
@@ -2337,7 +2519,7 @@ async fn run_ytdlp_download_job(
         .arg("-f")
         .arg(&fmt_sel)
         .arg("-o")
-        .arg(item.save_path.to_string_lossy().to_string());
+        .arg(escape_ytdlp_output_path(&item.save_path));
 
     if !item.yt_audio_only && ffmpeg_dir.is_some() {
         cmd.arg("--merge-output-format").arg("mp4");
@@ -2415,8 +2597,18 @@ async fn run_ytdlp_download_job(
                 let sig = *control_rx.borrow();
                 if sig == ControlSignal::Pause || sig == ControlSignal::Cancel {
                     let _ = child.kill().await;
+                    if sig == ControlSignal::Cancel {
+                        let mut part_os = item.save_path.as_os_str().to_os_string();
+                        part_os.push(".part");
+                        let _ = std::fs::remove_file(PathBuf::from(part_os));
+                    }
                     let mut s = snapshot.lock().unwrap();
                     s.status = DownloadStatus::Paused;
+                    if sig == ControlSignal::Cancel {
+                        s.downloaded = 0;
+                        s.segments.clear();
+                        s.reset_segments = true;
+                    }
                     s.transfer_rate_bps = 0.0;
                     s.eta_secs = None;
                     cancelled_or_paused = true;

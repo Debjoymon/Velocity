@@ -180,10 +180,29 @@ impl DownloadItem {
         }
     }
 
-    pub fn part_path(&self) -> PathBuf {
+    pub fn legacy_part_path(&self) -> PathBuf {
         let mut os = self.save_path.as_os_str().to_os_string();
         os.push(".vdm.part");
         PathBuf::from(os)
+    }
+
+    pub fn unique_part_path(&self) -> PathBuf {
+        let short_id = &self.id.simple().to_string()[..8];
+        let mut os = self.save_path.as_os_str().to_os_string();
+        os.push(format!(".{short_id}.vdm.part"));
+        PathBuf::from(os)
+    }
+
+    pub fn part_path(&self) -> PathBuf {
+        let unique = self.unique_part_path();
+        if unique.exists() {
+            return unique;
+        }
+        let legacy = self.legacy_part_path();
+        if !self.segments.is_empty() && legacy.exists() {
+            return legacy;
+        }
+        unique
     }
 
     pub fn window_title(&self) -> String {
@@ -954,5 +973,68 @@ mod tests {
         assert!(item.matches_search("nightly"));
         assert!(item.matches_search("PROGRAMS"));
         assert!(!item.matches_search("nonexistent_xyz"));
+    }
+
+    #[test]
+    fn test_unique_part_path_prevents_collision() {
+        let tmp_dir = std::env::temp_dir().join(format!("vel_part_test_{}", Uuid::new_v4().simple()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let save_path = tmp_dir.join("archive.zip");
+
+        let mk = |id: Uuid, segments: Vec<SegmentProgress>| DownloadItem {
+            id,
+            url: "https://example.com/archive.zip".to_string(),
+            final_url: None,
+            file_name: "archive.zip".to_string(),
+            save_path: save_path.clone(),
+            category: "Compressed".to_string(),
+            description: String::new(),
+            total_size: Some(1024),
+            downloaded: 0,
+            status: DownloadStatus::Paused,
+            resume_capable: true,
+            transfer_rate_bps: 0.0,
+            eta_secs: None,
+            last_try: Local::now(),
+            queue_name: None,
+            segments,
+            speed_limit: SpeedLimitConfig::default(),
+            completion_opts: CompletionOptions::default(),
+            referer: None,
+            user_agent: None,
+            cookies: None,
+            auth_user: None,
+            auth_pass: None,
+            yt_watch_url: None,
+            yt_height: None,
+            yt_audio_only: false,
+            yt_itag: None,
+        };
+
+        let a = mk(Uuid::new_v4(), Vec::new());
+        let b = mk(Uuid::new_v4(), Vec::new());
+        assert_ne!(a.part_path(), b.part_path());
+        assert!(a.part_path().to_string_lossy().ends_with(".vdm.part"));
+        assert!(b.part_path().to_string_lossy().ends_with(".vdm.part"));
+
+        let legacy_file = a.legacy_part_path();
+        std::fs::write(&legacy_file, b"partial").unwrap();
+        let legacy_item = mk(
+            Uuid::new_v4(),
+            vec![SegmentProgress {
+                id: 1,
+                start: 0,
+                end: 1023,
+                downloaded: 7,
+                info: "Paused".to_string(),
+            }],
+        );
+        assert_eq!(legacy_item.part_path(), legacy_file);
+
+        // Once unique part exists, unique takes precedence over legacy
+        std::fs::write(legacy_item.unique_part_path(), b"unique").unwrap();
+        assert_eq!(legacy_item.part_path(), legacy_item.unique_part_path());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

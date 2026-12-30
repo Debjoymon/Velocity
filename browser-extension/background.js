@@ -131,7 +131,7 @@ function isRecentlyCaptured(url) {
     if (now - ts > 6000) recentlyCaptured.delete(k);
   }
   const prev = recentlyCaptured.get(url);
-  return typeof prev === "number" && now - prev < 4000;
+  return typeof prev === "number" && now - prev < 1000;
 }
 
 function markCaptured(url) {
@@ -319,6 +319,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
       url: targetUrl,
       filename: null,
       referrer: info.pageUrl || (tab && tab.url) || null,
+      skipDedup: true,
     });
   } else if (info.menuItemId === MENU_DL_ALL) {
     await captureAllLinksFromTab(tab);
@@ -360,7 +361,7 @@ async function handleBrowserDownload(item, isFallback = false) {
       url: targetUrl,
       filename: item.filename || null,
       referrer: item.referrer || null,
-      skipDedup: false,
+      skipDedup: true,
     });
 
     if (ok) {
