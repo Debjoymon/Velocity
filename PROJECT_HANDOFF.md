@@ -9,7 +9,7 @@ Compact status snapshot for resuming work in a new chat with minimal tokens. Kee
 - **Latest Binary:** `dist/Velocity.exe` (`6,197,624` bytes, SHA-256 prefix `fba9213998d5`)
 - **Browser Extension:** MV3 **`v1.2.4`** (`browser-extension/`, 10 files), auto-extracted on launch to `%APPDATA%\Velocity\Velocity\config\browser-extension\`
 - **Config & Tools:** `%APPDATA%\Velocity\Velocity\config\{settings.json, downloads.json, bin\{yt-dlp.exe, ffmpeg.exe}}`
-- **Microsoft Store Branch:** `microsoft-store` (`7d7275b`, Actions run `52730047318`, 42/42 tests + `Velocity-Store-x64.msix` `2,532,097` bytes artifact; no `yt-dlp`/FFmpeg/social/updater/auto-startup).
+- **Microsoft Store Branch:** `microsoft-store` (`60d2a07`, Actions run `52732452525`, 35/35 tests + `Velocity-Store-x64.msix` `2,519,917` bytes artifact; zero `yt-dlp`/FFmpeg/`yt_*`/social-bar/updater refs, `launch_on_startup: false`).
 
 ## 2. Module Map
 - `src/main.rs` — Entry point, PerMonitorV2 DPI, single-instance lock, `--onboot`, scoped `Ctrl+F`.
