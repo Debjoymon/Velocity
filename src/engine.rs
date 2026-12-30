@@ -1589,9 +1589,9 @@ async fn run_download_job(
         let h = tokio::spawn(async move {
             let mut already_retired = false;
 
-            // Stagger ramp-up like IDM so concurrency-limited hosts (e.g. Gofile) aren't hit by 16 simultaneous opens
+            // Stagger ramp-up: first 4 workers at 60ms gaps, remaining at 200ms gaps (capped at 3s)
             if worker_id > 0 {
-                let delay_ms = (worker_id as u64 * 200).min(3000);
+                let delay_ms = worker_ramp_delay_ms(worker_id);
                 let deadline = Instant::now() + Duration::from_millis(delay_ms);
                 while Instant::now() < deadline {
                     if *ctrl_c.borrow() != ControlSignal::Run || err_c.lock().unwrap().is_some() {
@@ -2220,6 +2220,14 @@ pub fn format_preallocate_error(part_path: &std::path::Path, total: u64, err: &s
     format!("Cannot preallocate file: {err}")
 }
 
+fn worker_ramp_delay_ms(worker_id: usize) -> u64 {
+    match worker_id {
+        0 => 0,
+        1..=3 => worker_id as u64 * 60,
+        _ => (180 + (worker_id as u64 - 3) * 200).min(3000),
+    }
+}
+
 fn compute_rate(samples: &VecDeque<(Instant, u64)>) -> f64 {
     if samples.len() < 2 {
         return 0.0;
@@ -2678,6 +2686,17 @@ mod tests {
         assert_eq!(&data[..12], b"ABCDEFGH1234");
         assert!(data[12..32].iter().all(|&b| b == 0xAA));
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_worker_ramp_delay_ms() {
+        assert_eq!(worker_ramp_delay_ms(0), 0);
+        assert_eq!(worker_ramp_delay_ms(1), 60);
+        assert_eq!(worker_ramp_delay_ms(2), 120);
+        assert_eq!(worker_ramp_delay_ms(3), 180);
+        assert_eq!(worker_ramp_delay_ms(4), 380);
+        assert_eq!(worker_ramp_delay_ms(5), 580);
+        assert_eq!(worker_ramp_delay_ms(31), 3000);
     }
 }
 
