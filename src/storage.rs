@@ -56,6 +56,44 @@ pub fn sync_embedded_extension() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+fn prefs_contains_velocity_extension(raw: &str, ext_path_norm: &str) -> bool {
+    if raw.contains("Velocity Integration Module") {
+        return true;
+    }
+    if ext_path_norm.is_empty() {
+        return false;
+    }
+    let low = raw.to_lowercase();
+    let escaped_bs = ext_path_norm.replace('\\', "\\\\");
+    let fwd_slash = ext_path_norm.replace('\\', "/");
+    low.contains(&escaped_bs) || low.contains(&fwd_slash)
+}
+
+fn is_extension_installed_in_user_data(user_data_dir: &Path, ext_path_norm: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(user_data_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if name != "default" && !name.starts_with("profile ") {
+            continue;
+        }
+        for fname in ["Secure Preferences", "Preferences"] {
+            let p = path.join(fname);
+            if let Ok(raw) = std::fs::read_to_string(p) {
+                if prefs_contains_velocity_extension(&raw, ext_path_norm) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 #[cfg(windows)]
 pub fn is_extension_installed_in_browser(browser: &str) -> bool {
     let Ok(local) = std::env::var("LOCALAPPDATA") else {
@@ -63,23 +101,12 @@ pub fn is_extension_installed_in_browser(browser: &str) -> bool {
     };
     let ext_path_norm = extension_dir().to_string_lossy().to_lowercase();
     let rel = match browser.to_ascii_lowercase().as_str() {
-        "chrome" => r"Google\Chrome\User Data\Default",
-        "edge" => r"Microsoft\Edge\User Data\Default",
+        "chrome" => r"Google\Chrome\User Data",
+        "edge" => r"Microsoft\Edge\User Data",
         _ => return false,
     };
-    let base = PathBuf::from(local).join(rel);
-    for fname in ["Secure Preferences", "Preferences"] {
-        let p = base.join(fname);
-        if let Ok(raw) = std::fs::read_to_string(p) {
-            let low = raw.to_lowercase();
-            if raw.contains("Velocity Integration Module")
-                || (!ext_path_norm.is_empty() && low.contains(&ext_path_norm.replace('\\', "\\\\")))
-            {
-                return true;
-            }
-        }
-    }
-    false
+    let user_data_dir = PathBuf::from(local).join(rel);
+    is_extension_installed_in_user_data(&user_data_dir, &ext_path_norm)
 }
 
 #[cfg(not(windows))]
@@ -869,5 +896,35 @@ mod tests {
         assert_eq!(browser_spec("Chrome"), Some(("chrome.exe", "chrome://extensions")));
         assert_eq!(browser_spec("edge"), Some(("msedge.exe", "edge://extensions")));
         assert_eq!(browser_spec("firefox"), None);
+    }
+
+    #[test]
+    fn test_is_extension_installed_in_user_data_scans_profiles() {
+        let dir = std::env::temp_dir().join(format!("vel_ext_prof_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let default_dir = dir.join("Default");
+        let prof2_dir = dir.join("Profile 2");
+        let other_dir = dir.join("System Profile");
+        std::fs::create_dir_all(&default_dir).unwrap();
+        std::fs::create_dir_all(&prof2_dir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+
+        let ext_path = r"c:\users\demo\appdata\roaming\velocity\velocity\config\browser-extension";
+        std::fs::write(default_dir.join("Secure Preferences"), "{}").unwrap();
+        std::fs::write(other_dir.join("Secure Preferences"), "Velocity Integration Module").unwrap();
+        assert!(!is_extension_installed_in_user_data(&dir, ext_path));
+
+        std::fs::write(
+            prof2_dir.join("Secure Preferences"),
+            r#"{"extensions":{"settings":{"abc":{"path":"C:\\Users\\Demo\\AppData\\Roaming\\Velocity\\Velocity\\config\\browser-extension"}}}}"#,
+        )
+        .unwrap();
+        assert!(is_extension_installed_in_user_data(&dir, ext_path));
+        assert!(prefs_contains_velocity_extension(
+            r#"{"path":"C:/Users/Demo/AppData/Roaming/Velocity/Velocity/config/browser-extension"}"#,
+            ext_path
+        ));
+        assert!(!prefs_contains_velocity_extension("{}", ""));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
