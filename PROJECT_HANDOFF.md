@@ -4,7 +4,7 @@ Compact status snapshot for resuming work in a new chat with minimal tokens. Kee
 
 ## 1. Current Status
 - **Repository:** `https://github.com/Debjoymon/Velocity` (Public, branch `main`)
-- **Latest Code Commit:** `0f749fb` (Actions run `52715029869`, tests + build + Authenticode signing passed)
+- **Latest Code Commit:** `458665f` (Actions run `52721667665`, 41/41 tests + build + Authenticode signing passed)
 - **Release:** `https://github.com/Debjoymon/Velocity/releases/tag/v1.0.0` (`Velocity.exe` signed + `Velocity-Windows-x64.zip`)
 - **Latest Binary:** `dist/Velocity.exe` (`6,181,376` bytes, SHA-256 prefix `32486964d80f`)
 - **Browser Extension:** MV3 **`v1.2.4`** (`browser-extension/`, 10 files), auto-extracted on launch to `%APPDATA%\Velocity\Velocity\config\browser-extension\`
@@ -13,7 +13,7 @@ Compact status snapshot for resuming work in a new chat with minimal tokens. Kee
 ## 2. Module Map
 - `src/main.rs` — Entry point, PerMonitorV2 DPI, single-instance lock, `--onboot`, scoped `Ctrl+F`.
 - `src/model.rs` — `DownloadItem` (unique `.<id8>.vdm.part` with legacy fallback, YouTube fields), search, all 9 Options structs, updater/limiter/scheduler models.
-- `src/engine.rs` — HTTP/1.1 16/32-thread Range engine, NTFS sparse files (`FSCTL_SET_SPARSE`), staggered 200ms ramp-up, `Retry-After` + atomic `429`/`503` worker retirement, 30s read/chunk timeouts, `Accept-Encoding: identity`, `restart_or_resume()`, upfront disk-space checks, auto-retry, proxy/auth, `yt-dlp`/`FFmpeg` runner with `%` escaping.
+- `src/engine.rs` — HTTP/1.1 16/32-thread Range engine, 256 KB per-worker write buffer (200ms slow-net flush, truncated-end safe), flush-only `segs_shared` locking, NTFS sparse files (`FSCTL_SET_SPARSE`), staggered ramp-up (60ms first 4, 200ms rest), `Retry-After` + atomic `429`/`503` worker retirement, 30s read/chunk timeouts, `Accept-Encoding: identity`, EMA speed/ETA smoothing, `restart_or_resume()`, upfront disk-space checks, auto-retry, proxy/auth, `yt-dlp`/`FFmpeg` runner with `%` escaping & dynamic `--concurrent-fragments` (≤16).
 - `src/storage.rs` — Atomic JSON saves, startup registry (`--onboot`), system sleep prevention (`SetThreadExecutionState`), `SetSuspendState` Sleep, Chrome/Edge `SendInput` extensions page opener, embedded extension sync, WAV sound & virus scanner, `yt-dlp`/`FFmpeg` auto-download.
 - `src/bridge.rs` — Localhost bridge `127.0.0.1:17420` (5s timeout, strict `Origin` allowlist, `/ping` returns `BUILD_VERSION`, `/config`, `/capture`, `/capture-batch`) + clipboard watcher.
 - `src/updater.rs` — Token-free GitHub `/releases/latest` (fallback `/tags/v1.0.0`) auto-updater with SHA-256 verification and UTF-8 self-replace script.
@@ -31,7 +31,7 @@ Compact status snapshot for resuming work in a new chat with minimal tokens. Kee
 - Chrome/Edge MV3 extension (`v1.2.4`) + cookies/referer/UA + right-click menus + Batch Links + YouTube Watch/Shorts & FB/IG/TikTok/X floating video bar + auto `yt-dlp`/`FFmpeg` (with Netscape cookiejar & platform labels).
 - System Tray (Close-to-Tray) + Single-Instance Lock + Windows Startup (`--onboot`) + screen-off download support (`SetThreadExecutionState`).
 - Refresh Download Address, Properties, Multi-Select, Search (`Ctrl+F`), Global Speed Limiter, Auto-Retry, token-free In-App Auto-Updater.
-- Hardened: `200 OK`/Range mismatch guard, atomic JSON writes, `Origin` allowlist, Chrome/Edge reliable extensions opener & multi-profile extension detection, save-path edit preservation, NTFS sparse files + `429` ramp-up/atomic worker retirement, HTTP/1.1 + 30s timeouts + `identity`, graceful exit flush, unique `.<id8>.vdm.part` paths, `restart_or_resume()` race fix, single-connection disk check, `yt-dlp` `%` escaping, edited URL metadata clear, `WM_NCDESTROY` cleanup, Scheduler stop pause, completion shutdown ordering, no HTML landing-page hijack, `skipDedup` fix, optional CI Authenticode signing (`WINDOWS_CERT_PFX_BASE64` + `WINDOWS_CERT_PASSWORD`).
+- Hardened: `200 OK`/Range mismatch guard, atomic JSON writes, `Origin` allowlist, Chrome/Edge reliable extensions opener & multi-profile extension detection, save-path edit preservation, NTFS sparse files + 256 KB write buffer + flush-only locking + `429` ramp-up/atomic worker retirement, HTTP/1.1 + 30s timeouts + `identity`, graceful exit flush, unique `.<id8>.vdm.part` paths, `restart_or_resume()` race fix, single-connection disk check, `yt-dlp` `%` escaping, edited URL metadata clear, `WM_NCDESTROY` cleanup, Scheduler stop pause, completion shutdown ordering, no HTML landing-page hijack, `skipDedup` fix, optional CI Authenticode signing (`WINDOWS_CERT_PFX_BASE64` + `WINDOWS_CERT_PASSWORD`).
 
 ## 4. Remaining Optional IDM Backlog
 1. Drag & Drop + Floating Drop Target.
