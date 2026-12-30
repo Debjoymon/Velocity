@@ -9,7 +9,7 @@ mod ui;
 #[cfg(windows)]
 fn main() {
     use std::ptr::{null, null_mut};
-    use ui::main_win::{create_main_window, WM_SHOW_EXISTING};
+    use ui::main_win::{create_main_window, ID_VIEW_SEARCH, WM_SHOW_EXISTING};
     use ui::state::{NativeApp, APP};
     use ui::win32_util::to_wide;
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
@@ -19,6 +19,7 @@ fn main() {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, FindWindowW, GetMessageW, PostMessageW, TranslateMessage, MSG,
+        WM_COMMAND, WM_KEYDOWN,
     };
 
     #[link(name = "kernel32")]
@@ -28,6 +29,10 @@ fn main() {
             b_initial_owner: i32,
             lp_name: *const u16,
         ) -> HANDLE;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetKeyState(n_virt_key: i32) -> i16;
     }
 
     let start_minimized = std::env::args().skip(1).any(|arg| {
@@ -71,11 +76,18 @@ fn main() {
         *cell.borrow_mut() = Some(NativeApp::new(handle));
     });
 
-    let _main = create_main_window(start_minimized);
+    let main_hwnd = create_main_window(start_minimized);
 
     unsafe {
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if msg.message == WM_KEYDOWN
+                && msg.wParam == ('F' as usize)
+                && GetKeyState(0x11) < 0
+            {
+                PostMessageW(main_hwnd, WM_COMMAND, ID_VIEW_SEARCH, 0);
+                continue;
+            }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

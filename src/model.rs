@@ -202,6 +202,17 @@ impl DownloadItem {
     pub fn last_try_short(&self) -> String {
         self.last_try.format("%b %d %H:%M").to_string()
     }
+
+    pub fn matches_search(&self, query: &str) -> bool {
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return true;
+        }
+        self.file_name.to_ascii_lowercase().contains(&q)
+            || self.url.to_ascii_lowercase().contains(&q)
+            || self.description.to_ascii_lowercase().contains(&q)
+            || self.category.to_ascii_lowercase().contains(&q)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -572,6 +583,22 @@ impl Default for SchedulerSettings {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct GlobalSpeedLimiterSettings {
+    pub enabled: bool,
+    pub max_kb_per_sec: u64,
+}
+
+impl Default for GlobalSpeedLimiterSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_kb_per_sec: 512,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppSettings {
     pub general: GeneralSettings,
     pub connection: ConnectionSettings,
@@ -583,6 +610,7 @@ pub struct AppSettings {
     pub site_logins: Vec<SiteLogin>,
     pub sounds: SoundsSettings,
     pub scheduler: SchedulerSettings,
+    pub speed_limiter: GlobalSpeedLimiterSettings,
     pub custom_categories: Vec<String>,
     pub quota_history: Vec<(i64, u64)>,
 }
@@ -600,6 +628,7 @@ impl Default for AppSettings {
             site_logins: Vec::new(),
             sounds: SoundsSettings::default(),
             scheduler: SchedulerSettings::default(),
+            speed_limiter: GlobalSpeedLimiterSettings::default(),
             custom_categories: Vec::new(),
             quota_history: Vec::new(),
         }
@@ -847,4 +876,56 @@ pub fn make_unique_path(path: &Path) -> PathBuf {
         }
     }
     path.to_path_buf()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_global_speed_limiter_defaults() {
+        let s = GlobalSpeedLimiterSettings::default();
+        assert!(!s.enabled);
+        assert_eq!(s.max_kb_per_sec, 512);
+    }
+
+    #[test]
+    fn test_download_item_matches_search() {
+        let item = DownloadItem {
+            id: Uuid::new_v4(),
+            url: "https://cdn.example.com/archive/build-v2.zip".to_string(),
+            final_url: None,
+            file_name: "Velocity-Setup.exe".to_string(),
+            save_path: PathBuf::from("Velocity-Setup.exe"),
+            category: "Programs".to_string(),
+            description: "Nightly installer package".to_string(),
+            total_size: Some(1024),
+            downloaded: 0,
+            status: DownloadStatus::Paused,
+            resume_capable: true,
+            transfer_rate_bps: 0.0,
+            eta_secs: None,
+            last_try: Local::now(),
+            queue_name: None,
+            segments: Vec::new(),
+            speed_limit: SpeedLimitConfig::default(),
+            completion_opts: CompletionOptions::default(),
+            referer: None,
+            user_agent: None,
+            cookies: None,
+            auth_user: None,
+            auth_pass: None,
+            yt_watch_url: None,
+            yt_height: None,
+            yt_audio_only: false,
+            yt_itag: None,
+        };
+        assert!(item.matches_search(""));
+        assert!(item.matches_search("   "));
+        assert!(item.matches_search("velocity"));
+        assert!(item.matches_search("build-v2"));
+        assert!(item.matches_search("nightly"));
+        assert!(item.matches_search("PROGRAMS"));
+        assert!(!item.matches_search("nonexistent_xyz"));
+    }
 }

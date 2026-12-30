@@ -221,6 +221,34 @@ pub struct BatchWinState {
     pub req: BatchCaptureRequest,
 }
 
+pub struct PropertiesWinState {
+    pub hwnd: HWND,
+    pub item_id: Uuid,
+    pub url_edit: HWND,
+    pub ref_edit: HWND,
+    pub cat_combo: HWND,
+    pub save_edit: HWND,
+    pub desc_edit: HWND,
+    pub user_edit: HWND,
+    pub pass_edit: HWND,
+}
+
+pub struct RefreshAddrWinState {
+    pub hwnd: HWND,
+    pub item_id: Uuid,
+    pub url_edit: HWND,
+    pub ref_edit: HWND,
+    pub cookies_edit: HWND,
+    pub resume_chk: HWND,
+    pub status_lbl: HWND,
+}
+
+pub struct SpeedLimiterWinState {
+    pub hwnd: HWND,
+    pub enable_chk: HWND,
+    pub kbps_edit: HWND,
+}
+
 pub struct NativeApp {
     pub runtime: tokio::runtime::Handle,
     pub manager: DownloadManager,
@@ -235,6 +263,8 @@ pub struct NativeApp {
     pub downloads: Vec<DownloadItem>,
     pub displayed_ids: Vec<Uuid>,
     pub selected_id: Option<Uuid>,
+    pub selected_ids: Vec<Uuid>,
+    pub search_query: String,
     pub filter: SidebarFilter,
     pub sort_col: SortColumn,
     pub sort_asc: bool,
@@ -253,9 +283,14 @@ pub struct NativeApp {
     pub brush_shade: HBRUSH,
 
     pub main_hwnd: HWND,
+    pub main_menu_hwnd: windows_sys::Win32::UI::WindowsAndMessaging::HMENU,
     pub toolbar_hwnd: HWND,
     pub cat_label_hwnd: HWND,
     pub cat_close_hwnd: HWND,
+    pub search_lbl_hwnd: HWND,
+    pub search_edit_hwnd: HWND,
+    pub search_clear_hwnd: HWND,
+    pub status_badge_hwnd: HWND,
     pub tree_hwnd: HWND,
     pub list_hwnd: HWND,
     pub hover_tb_idx: i32,
@@ -266,6 +301,9 @@ pub struct NativeApp {
     pub options_win: Option<OptionsWinState>,
     pub scheduler_win: Option<SchedulerWinState>,
     pub batch_win: Option<BatchWinState>,
+    pub properties_win: Option<PropertiesWinState>,
+    pub refresh_addr_win: Option<RefreshAddrWinState>,
+    pub speed_limiter_win: Option<SpeedLimiterWinState>,
     pub progress_wins: HashMap<Uuid, ProgressWinState>,
     pub complete_wins: HashMap<Uuid, HWND>,
 
@@ -309,6 +347,10 @@ impl NativeApp {
         spawn_clipboard_watcher(settings_shared.clone(), capture_tx);
 
         let manager = DownloadManager::new(runtime.clone());
+        manager.set_global_speed_limit(
+            settings.speed_limiter.enabled,
+            settings.speed_limiter.max_kb_per_sec,
+        );
         let icons = NativeIcons::new();
 
         // Spacious readable 10.5pt ClearType Segoe UI for Home/Download/Progress,
@@ -341,6 +383,8 @@ impl NativeApp {
             downloads,
             displayed_ids: Vec::new(),
             selected_id: None,
+            selected_ids: Vec::new(),
+            search_query: String::new(),
             filter: SidebarFilter::All,
             sort_col: SortColumn::LastTry,
             sort_asc: false,
@@ -357,9 +401,14 @@ impl NativeApp {
             brush_toolbar,
             brush_shade,
             main_hwnd: null_mut(),
+            main_menu_hwnd: null_mut(),
             toolbar_hwnd: null_mut(),
             cat_label_hwnd: null_mut(),
             cat_close_hwnd: null_mut(),
+            search_lbl_hwnd: null_mut(),
+            search_edit_hwnd: null_mut(),
+            search_clear_hwnd: null_mut(),
+            status_badge_hwnd: null_mut(),
             tree_hwnd: null_mut(),
             list_hwnd: null_mut(),
             hover_tb_idx: -1,
@@ -369,6 +418,9 @@ impl NativeApp {
             options_win: None,
             scheduler_win: None,
             batch_win: None,
+            properties_win: None,
+            refresh_addr_win: None,
+            speed_limiter_win: None,
             progress_wins: HashMap::new(),
             complete_wins: HashMap::new(),
             last_save: Instant::now(),
@@ -384,6 +436,10 @@ impl NativeApp {
     pub fn sync_settings(&mut self) {
         self.bridge_enabled
             .store(self.settings.general.browser_integration_enabled, Ordering::Relaxed);
+        self.manager.set_global_speed_limit(
+            self.settings.speed_limiter.enabled,
+            self.settings.speed_limiter.max_kb_per_sec,
+        );
         *self.settings_shared.lock().unwrap() = self.settings.clone();
         set_launch_on_startup(self.settings.general.launch_on_startup);
         save_settings(&self.settings);
@@ -550,7 +606,7 @@ impl NativeApp {
     }
 
     pub fn matches_filter(&self, item: &DownloadItem) -> bool {
-        match &self.filter {
+        let side_ok = match &self.filter {
             SidebarFilter::All => true,
             SidebarFilter::Category(cat) => item.category.eq_ignore_ascii_case(cat),
             SidebarFilter::Unfinished => item.status.is_unfinished(),
@@ -563,7 +619,57 @@ impl NativeApp {
             }
             SidebarFilter::Grabber => false,
             SidebarFilter::Queue(q) => item.queue_name.as_deref() == Some(q.as_str()),
+        };
+        side_ok && item.matches_search(&self.search_query)
+    }
+
+    pub fn effective_selected_ids(&self) -> Vec<Uuid> {
+        if !self.selected_ids.is_empty() {
+            self.selected_ids.clone()
+        } else {
+            self.selected_id.into_iter().collect()
         }
+    }
+
+    pub fn apply_refreshed_address(
+        &mut self,
+        id: Uuid,
+        new_url: String,
+        referer: Option<String>,
+        user_agent: Option<String>,
+        cookies: Option<String>,
+        start_now: bool,
+    ) -> bool {
+        self.manager.pause(id);
+        let updated = if let Some(item) = self.downloads.iter_mut().find(|d| d.id == id) {
+            item.url = new_url;
+            item.final_url = None;
+            if let Some(r) = referer.filter(|s| !s.trim().is_empty()) {
+                item.referer = Some(r);
+            }
+            if let Some(ua) = user_agent.filter(|s| !s.trim().is_empty()) {
+                item.user_agent = Some(ua);
+            }
+            if let Some(ck) = cookies.filter(|s| !s.trim().is_empty()) {
+                item.cookies = Some(ck);
+            }
+            if item.total_size.is_some() && !item.segments.is_empty() && item.part_path().exists() {
+                item.resume_capable = true;
+            }
+            item.status = DownloadStatus::Paused;
+            item.last_try = Local::now();
+            true
+        } else {
+            false
+        };
+        if updated {
+            self.dirty = true;
+            if start_now {
+                self.start_or_resume_id(id, false);
+            }
+            self.save_all();
+        }
+        updated
     }
 
     pub fn sorted_filtered_ids(&self) -> Vec<Uuid> {
@@ -594,13 +700,21 @@ impl NativeApp {
     }
 
     pub fn selected_capabilities(&self) -> (bool, bool, bool, bool, bool) {
-        let sel = self.selected_id.and_then(|id| self.downloads.iter().find(|d| d.id == id));
-        let can_resume = sel
-            .map(|d| matches!(d.status, DownloadStatus::Paused | DownloadStatus::Queued | DownloadStatus::Error(_)))
-            .unwrap_or(false);
-        let can_stop = sel.map(|d| d.status.is_active()).unwrap_or(false);
+        let ids = self.effective_selected_ids();
+        let mut can_resume = false;
+        let mut can_stop = false;
+        for id in &ids {
+            if let Some(d) = self.downloads.iter().find(|x| x.id == *id) {
+                if matches!(d.status, DownloadStatus::Paused | DownloadStatus::Queued | DownloadStatus::Error(_)) {
+                    can_resume = true;
+                }
+                if d.status.is_active() {
+                    can_stop = true;
+                }
+            }
+        }
         let any_active = self.downloads.iter().any(|d| d.status.is_active());
-        let can_delete = sel.is_some();
+        let can_delete = !ids.is_empty();
         let any_completed = self.downloads.iter().any(|d| d.status == DownloadStatus::Complete);
         (can_resume, can_stop, any_active, can_delete, any_completed)
     }

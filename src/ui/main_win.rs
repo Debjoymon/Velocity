@@ -4,8 +4,9 @@ use crate::storage::{
 };
 use crate::ui::download_info_win::{open_download_info_window, update_download_info_probe};
 use crate::ui::extra_wins::{
-    open_add_url_window, open_batch_links_window, open_complete_window,
-    open_extension_setup_window, open_scheduler_window,
+    handle_browser_refresh_capture, open_add_url_window, open_batch_links_window,
+    open_complete_window, open_extension_setup_window, open_properties_window,
+    open_refresh_address_window, open_scheduler_window, open_speed_limiter_window,
 };
 use crate::ui::options_win::open_options_window;
 use crate::ui::progress_win::{open_progress_window, refresh_progress_window};
@@ -15,10 +16,11 @@ use crate::ui::raster::win32::{
     TV_ICON_VIDEO,
 };
 use crate::ui::raster::{file_icon_kind_for, ALL_TOOLBAR_ICONS, ToolbarIcon};
-use crate::ui::state::{SidebarFilter, SortColumn, APP};
+use crate::ui::state::{SidebarFilter, SortColumn, APP, BG_BRUSH};
 use crate::ui::win32_util::{
     bring_window_to_front, center_rect, create_child, draw_rect_border, fill_solid, get_hinstance,
-    lv_add_col, lv_insert_row, lv_set_subitem, rgb, sanitize_filename_basename, to_wide, tv_insert,
+    get_window_text, lv_add_col, lv_insert_row, lv_set_subitem, rgb, sanitize_filename_basename,
+    set_window_text, to_wide, tv_insert,
 };
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -27,17 +29,17 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM}
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC,
     CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect,
-    SelectObject, SetBkMode, SetTextColor, DT_CENTER, DT_SINGLELINE, DT_VCENTER, PAINTSTRUCT,
-    SRCCOPY, TRANSPARENT,
+    SelectObject, SetBkColor, SetBkMode, SetTextColor, DT_CENTER, DT_SINGLELINE, DT_VCENTER,
+    HDC, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::UI::Controls::{
-    HTREEITEM, LVN_COLUMNCLICK, LVN_ITEMCHANGED, LVM_DELETEALLITEMS, LVM_SETCOLUMNWIDTH,
-    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVSIL_SMALL, LVS_EX_DOUBLEBUFFER,
-    LVS_EX_FULLROWSELECT, LVS_EX_GRIDLINES, LVS_EX_SUBITEMIMAGES, LVS_REPORT, LVS_SHOWSELALWAYS,
-    LVS_SINGLESEL, NMLISTVIEW, NMHDR, NMTREEVIEWW, NM_DBLCLK, NM_RCLICK, TVE_EXPAND,
-    TVGN_CARET, TVM_EXPAND, TVM_SELECTITEM, TVM_SETIMAGELIST, TVM_SETITEMHEIGHT, TVN_SELCHANGEDW,
-    TVSIL_NORMAL, TVS_HASBUTTONS, TVS_HASLINES, TVS_LINESATROOT, TVS_SHOWSELALWAYS, WC_LISTVIEWW,
-    WC_TREEVIEWW,
+    HTREEITEM, LVITEMW, LVN_COLUMNCLICK, LVN_ITEMCHANGED, LVM_DELETEALLITEMS, LVM_GETITEMCOUNT,
+    LVM_GETNEXTITEM, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST,
+    LVM_SETITEMSTATE, LVNI_SELECTED, LVSIL_SMALL, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT,
+    LVS_EX_GRIDLINES, LVS_EX_SUBITEMIMAGES, LVS_REPORT, LVS_SHOWSELALWAYS, NMLISTVIEW, NMHDR,
+    NMTREEVIEWW, NM_DBLCLK, NM_RCLICK, TVE_EXPAND, TVGN_CARET, TVM_EXPAND, TVM_SELECTITEM,
+    TVM_SETIMAGELIST, TVM_SETITEMHEIGHT, TVN_SELCHANGEDW, TVSIL_NORMAL, TVS_HASBUTTONS,
+    TVS_HASLINES, TVS_LINESATROOT, TVS_SHOWSELALWAYS, WC_LISTVIEWW, WC_TREEVIEWW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows_sys::Win32::UI::Shell::{
@@ -45,15 +47,16 @@ use windows_sys::Win32::UI::Shell::{
     NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateMenu, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-    DrawIconEx, GetClientRect, GetCursorPos, LoadCursorW, MessageBoxW, MoveWindow, PostMessageW,
-    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SendMessageW, SetForegroundWindow,
-    SetMenu, SetTimer, ShowWindow, TrackPopupMenu, CS_HREDRAW, CS_VREDRAW, DI_NORMAL, HICON,
-    ICON_BIG, ICON_SMALL, IDC_ARROW, MB_ICONINFORMATION, MB_OK, MF_POPUP, MF_SEPARATOR, MF_STRING,
-    MINMAXINFO, SW_HIDE, SW_SHOW, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_CLOSE, WM_COMMAND,
-    WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NOTIFY, WM_NULL, WM_PAINT, WM_QUERYENDSESSION,
-    WM_RBUTTONUP, WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
+    AppendMenuW, CheckMenuItem, CreateMenu, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyMenu, DrawIconEx, GetClientRect, GetCursorPos, LoadCursorW, MessageBoxW, MoveWindow,
+    PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SendMessageW,
+    SetForegroundWindow, SetMenu, SetTimer, ShowWindow, TrackPopupMenu, CS_HREDRAW, CS_VREDRAW,
+    DI_NORMAL, HICON, ICON_BIG, ICON_SMALL, IDC_ARROW, MB_ICONINFORMATION, MB_OK, MF_BYCOMMAND,
+    MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MINMAXINFO, SW_HIDE, SW_SHOW,
+    TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLORSTATIC,
+    WM_DESTROY, WM_ENDSESSION, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NOTIFY, WM_NULL, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP,
+    WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN,
     WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
@@ -61,11 +64,32 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 extern "system" {
     fn IsIconic(hwnd: HWND) -> i32;
     fn IsWindowVisible(hwnd: HWND) -> i32;
+    fn GetKeyState(n_virt_key: i32) -> i16;
     fn SetMenuDefaultItem(
         hmenu: windows_sys::Win32::UI::WindowsAndMessaging::HMENU,
         u_item: u32,
         f_by_pos: u32,
     ) -> i32;
+}
+
+#[repr(C)]
+struct NMLVKEYDOWN {
+    hdr: NMHDR,
+    w_vkey: u16,
+    flags: u32,
+}
+
+const LVN_KEYDOWN: u32 = (-155i32) as u32;
+const LVIS_SELECTED: u32 = 0x0002;
+const EM_SETCUEBANNER: u32 = 0x1501;
+const EN_CHANGE: usize = 0x0300;
+const ES_AUTOHSCROLL: u32 = 0x0080;
+const SS_RIGHT: u32 = 0x0002;
+const SS_NOTIFY: u32 = 0x0100;
+const BS_PUSHBUTTON: u32 = 0x0000;
+
+thread_local! {
+    static STATUS_BADGE_HWND: std::cell::Cell<HWND> = const { std::cell::Cell::new(null_mut()) };
 }
 
 pub const WM_TRAYICON: u32 = 0x8064; // WM_APP + 100
@@ -100,6 +124,7 @@ const ID_ITEM_OPEN_FOLDER: usize = 1015;
 const ID_ITEM_PROGRESS: usize = 1016;
 const ID_ITEM_REDOWNLOAD: usize = 1017;
 const ID_ITEM_COPY_URL: usize = 1018;
+const ID_ITEM_REFRESH_ADDR: usize = 1019;
 const ID_DL_STOP_ALL: usize = 1020;
 const ID_DL_DEL_COMPLETED: usize = 1021;
 const ID_DL_SCHEDULER: usize = 1022;
@@ -108,11 +133,15 @@ const ID_DL_STOP_MAIN_Q: usize = 1024;
 const ID_DL_START_SYNC_Q: usize = 1025;
 const ID_DL_STOP_SYNC_Q: usize = 1026;
 const ID_DL_OPTIONS: usize = 1027;
+const ID_ITEM_PROPERTIES: usize = 1028;
+const ID_DL_SL_TOGGLE: usize = 1029;
 const ID_VIEW_TOGGLE_CAT: usize = 1030;
 const ID_VIEW_SHOW_CAT: usize = 1031;
 const ID_VIEW_SORT_NAME: usize = 1032;
 const ID_VIEW_SORT_SIZE: usize = 1033;
 const ID_VIEW_SORT_STATUS: usize = 1034;
+const ID_DL_SL_SETTINGS: usize = 1035;
+pub const ID_VIEW_SEARCH: usize = 1036;
 const ID_HELP_ABOUT: usize = 1040;
 const ID_HELP_TELL_FRIEND: usize = 1041;
 const ID_REG_INFO: usize = 1050;
@@ -123,6 +152,9 @@ const IDC_TOOLBAR: usize = 2001;
 const IDC_CAT_CLOSE: usize = 2002;
 const IDC_TREE: usize = 2003;
 const IDC_LIST: usize = 2004;
+const IDC_SEARCH_EDIT: usize = 2005;
+const IDC_SEARCH_CLEAR: usize = 2006;
+const IDC_STATUS_BADGE: usize = 2007;
 
 const TIMER_TICK: usize = 1;
 
@@ -337,12 +369,14 @@ pub fn create_main_window(start_minimized: bool) -> HWND {
         let menu = build_main_menu();
         SetMenu(hwnd, menu);
 
-        let (font_ui, app_big, app_small, tree_iml, file_iml) = APP.with(|cell| {
+        let (font_ui, font_small, app_big, app_small, tree_iml, file_iml) = APP.with(|cell| {
             let mut opt = cell.borrow_mut();
             let app = opt.as_mut().unwrap();
             app.main_hwnd = hwnd;
+            app.main_menu_hwnd = menu;
             (
                 app.font_ui,
+                app.font_small,
                 app.icons.app_icon_big,
                 app.icons.app_icon_small,
                 app.icons.tree_iml,
@@ -422,17 +456,62 @@ pub fn create_main_window(start_minimized: bool) -> HWND {
         SendMessageW(tree, TVM_SETITEMHEIGHT, 21, 0);
         populate_tree(tree);
 
-        // Native Win32 SysListView32 (classic soft sunken border + 8 IDM columns!)
+        // Search bar + Global Speed Limiter badge above ListView
+        let search_lbl = create_child(0, "STATIC", "Search:", WS_CHILD | WS_VISIBLE, 198, 84, 52, 20, hwnd, 0, font_ui);
+        let search_edit = create_child(
+            0,
+            "EDIT",
+            "",
+            WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
+            252,
+            82,
+            240,
+            22,
+            hwnd,
+            IDC_SEARCH_EDIT,
+            font_small,
+        );
+        let cue = to_wide("Filter by name, URL, or description...");
+        SendMessageW(search_edit, EM_SETCUEBANNER, 1, cue.as_ptr() as isize);
+        let search_clear = create_child(
+            0,
+            "BUTTON",
+            "×",
+            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+            496,
+            82,
+            22,
+            22,
+            hwnd,
+            IDC_SEARCH_CLEAR,
+            font_small,
+        );
+        let status_badge = create_child(
+            0,
+            "STATIC",
+            "",
+            WS_CHILD | WS_VISIBLE | SS_RIGHT | SS_NOTIFY,
+            600,
+            84,
+            260,
+            20,
+            hwnd,
+            IDC_STATUS_BADGE,
+            font_small,
+        );
+        STATUS_BADGE_HWND.with(|c| c.set(status_badge));
+
+        // Native Win32 SysListView32 (multi-select enabled + 8 IDM columns!)
         let lv_cls = String::from_utf16_lossy(&slice_from_cstr(WC_LISTVIEWW));
         let lv = create_child(
             WS_EX_CLIENTEDGE,
             &lv_cls,
             "",
-            WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+            WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SHOWSELALWAYS,
             198,
-            84,
+            108,
             980,
-            460,
+            440,
             hwnd,
             IDC_LIST,
             font_ui,
@@ -456,6 +535,10 @@ pub fn create_main_window(start_minimized: bool) -> HWND {
             app.toolbar_hwnd = tb;
             app.cat_label_hwnd = cat_lbl;
             app.cat_close_hwnd = cat_close;
+            app.search_lbl_hwnd = search_lbl;
+            app.search_edit_hwnd = search_edit;
+            app.search_clear_hwnd = search_clear;
+            app.status_badge_hwnd = status_badge;
             app.tree_hwnd = tree;
             app.list_hwnd = lv;
         });
@@ -472,6 +555,7 @@ pub fn create_main_window(start_minimized: bool) -> HWND {
                 a.last_tray_tip = "Velocity 1.0".to_string();
             }
         });
+        refresh_speed_limiter_ui();
 
         if start_minimized {
             ShowWindow(hwnd, SW_HIDE);
@@ -551,17 +635,25 @@ unsafe fn build_main_menu() -> windows_sys::Win32::UI::WindowsAndMessaging::HMEN
     let m_file = CreatePopupMenu();
     AppendMenuW(m_file, MF_STRING, ID_ITEM_RESUME, to_wide("Resume").as_ptr());
     AppendMenuW(m_file, MF_STRING, ID_ITEM_STOP, to_wide("Stop").as_ptr());
+    AppendMenuW(m_file, MF_STRING, ID_ITEM_REFRESH_ADDR, to_wide("Refresh Download Address...").as_ptr());
     AppendMenuW(m_file, MF_STRING, ID_ITEM_REMOVE, to_wide("Remove").as_ptr());
     AppendMenuW(m_file, MF_STRING, ID_ITEM_REMOVE_FILE, to_wide("Remove with file").as_ptr());
     AppendMenuW(m_file, MF_SEPARATOR, 0, null());
     AppendMenuW(m_file, MF_STRING, ID_ITEM_OPEN, to_wide("Open file").as_ptr());
     AppendMenuW(m_file, MF_STRING, ID_ITEM_OPEN_FOLDER, to_wide("Open folder").as_ptr());
+    AppendMenuW(m_file, MF_SEPARATOR, 0, null());
+    AppendMenuW(m_file, MF_STRING, ID_ITEM_PROPERTIES, to_wide("Properties...").as_ptr());
     AppendMenuW(menubar, MF_POPUP, m_file as usize, to_wide("File").as_ptr());
+
+    let m_sl = CreatePopupMenu();
+    AppendMenuW(m_sl, MF_STRING, ID_DL_SL_TOGGLE, to_wide("Turn On").as_ptr());
+    AppendMenuW(m_sl, MF_STRING, ID_DL_SL_SETTINGS, to_wide("Settings...").as_ptr());
 
     let m_dl = CreatePopupMenu();
     AppendMenuW(m_dl, MF_STRING, ID_DL_STOP_ALL, to_wide("Stop All").as_ptr());
     AppendMenuW(m_dl, MF_STRING, ID_DL_DEL_COMPLETED, to_wide("Delete All Completed").as_ptr());
     AppendMenuW(m_dl, MF_SEPARATOR, 0, null());
+    AppendMenuW(m_dl, MF_POPUP, m_sl as usize, to_wide("Speed Limiter").as_ptr());
     AppendMenuW(m_dl, MF_STRING, ID_DL_SCHEDULER, to_wide("Scheduler...").as_ptr());
     AppendMenuW(m_dl, MF_STRING, ID_DL_START_MAIN_Q, to_wide("Start Main Queue").as_ptr());
     AppendMenuW(m_dl, MF_STRING, ID_DL_STOP_MAIN_Q, to_wide("Stop Main Queue").as_ptr());
@@ -570,6 +662,8 @@ unsafe fn build_main_menu() -> windows_sys::Win32::UI::WindowsAndMessaging::HMEN
     AppendMenuW(menubar, MF_POPUP, m_dl as usize, to_wide("Downloads").as_ptr());
 
     let m_view = CreatePopupMenu();
+    AppendMenuW(m_view, MF_STRING, ID_VIEW_SEARCH, to_wide("Search downloads\tCtrl+F").as_ptr());
+    AppendMenuW(m_view, MF_SEPARATOR, 0, null());
     AppendMenuW(m_view, MF_STRING, ID_VIEW_TOGGLE_CAT, to_wide("Toggle Categories panel").as_ptr());
     AppendMenuW(m_view, MF_STRING, ID_VIEW_SHOW_CAT, to_wide("Show Categories panel").as_ptr());
     AppendMenuW(m_view, MF_SEPARATOR, 0, null());
@@ -600,13 +694,17 @@ pub fn layout_main_children(hwnd: HWND) {
         let ch = rc.bottom - rc.top;
         let tb_h = 78;
 
-        let (tb, cat_lbl, cat_close, tree, lv, show_cat) = APP.with(|cell| {
+        let (tb, cat_lbl, cat_close, s_lbl, s_edit, s_clr, badge, tree, lv, show_cat) = APP.with(|cell| {
             let opt = cell.borrow();
             let app = opt.as_ref().unwrap();
             (
                 app.toolbar_hwnd,
                 app.cat_label_hwnd,
                 app.cat_close_hwnd,
+                app.search_lbl_hwnd,
+                app.search_edit_hwnd,
+                app.search_clear_hwnd,
+                app.status_badge_hwnd,
                 app.tree_hwnd,
                 app.list_hwnd,
                 app.show_categories,
@@ -615,7 +713,7 @@ pub fn layout_main_children(hwnd: HWND) {
 
         MoveWindow(tb, 0, 0, cw, tb_h, 1);
 
-        let lv_w = if show_cat {
+        let (lv_x, lv_w) = if show_cat {
             let cat_w = 186;
             ShowWindow(cat_lbl, SW_SHOW);
             ShowWindow(cat_close, SW_SHOW);
@@ -623,22 +721,106 @@ pub fn layout_main_children(hwnd: HWND) {
             MoveWindow(cat_lbl, 8, tb_h + 7, cat_w - 26, 20, 1);
             MoveWindow(cat_close, 6 + cat_w - 18, tb_h + 7, 17, 17, 1);
             MoveWindow(tree, 6, tb_h + 29, cat_w, (ch - tb_h - 35).max(40), 1);
+            let lx = 6 + cat_w + 6;
             let lw = (cw - cat_w - 18).max(80);
-            MoveWindow(lv, 6 + cat_w + 6, tb_h + 6, lw, (ch - tb_h - 12).max(40), 1);
-            lw
+            (lx, lw)
         } else {
             ShowWindow(cat_lbl, SW_HIDE);
             ShowWindow(cat_close, SW_HIDE);
             ShowWindow(tree, SW_HIDE);
-            let lw = (cw - 12).max(80);
-            MoveWindow(lv, 6, tb_h + 6, lw, (ch - tb_h - 12).max(40), 1);
-            lw
+            (6, (cw - 12).max(80))
         };
+
+        // Search strip aligned horizontally with Categories label; ListView top aligns with TreeView!
+        let edit_w = (lv_w - 310).clamp(160, 320);
+        MoveWindow(s_lbl, lv_x, tb_h + 7, 52, 20, 1);
+        MoveWindow(s_edit, lv_x + 54, tb_h + 4, edit_w, 22, 1);
+        MoveWindow(s_clr, lv_x + 58 + edit_w, tb_h + 4, 22, 22, 1);
+        let badge_x = lv_x + 88 + edit_w;
+        let badge_w = (lv_x + lv_w - badge_x).max(0);
+        MoveWindow(badge, badge_x, tb_h + 7, badge_w, 20, 1);
+        MoveWindow(lv, lv_x, tb_h + 29, lv_w, (ch - tb_h - 35).max(40), 1);
 
         // Auto-fit Description column so it NEVER clips or spawns a stray horizontal scrollbar!
         let desc_w = (lv_w - 835).max(140);
         SendMessageW(lv, LVM_SETCOLUMNWIDTH, 7, desc_w as isize);
     }
+}
+
+pub fn refresh_speed_limiter_ui() {
+    let info = APP.with(|cell| {
+        let mut opt = cell.borrow_mut();
+        let app = opt.as_mut()?;
+        let en = app.settings.speed_limiter.enabled;
+        let kbps = app.settings.speed_limiter.max_kb_per_sec;
+        let active_cnt = app.downloads.iter().filter(|d| d.status.is_active()).count();
+        let mut tip = if active_cnt == 0 {
+            "Velocity 1.0".to_string()
+        } else {
+            format!("Velocity 1.0 - {active_cnt} active")
+        };
+        if en {
+            tip.push_str(&format!(" | Limit: {kbps} KB/s"));
+        }
+        let tip_changed = if tip != app.last_tray_tip {
+            app.last_tray_tip = tip.clone();
+            Some(tip)
+        } else {
+            None
+        };
+        Some((
+            app.main_hwnd,
+            app.main_menu_hwnd,
+            app.status_badge_hwnd,
+            en,
+            kbps,
+            tip_changed,
+        ))
+    });
+    let Some((main_hwnd, menu, badge, en, kbps, tip_opt)) = info else {
+        return;
+    };
+    unsafe {
+        if !menu.is_null() {
+            let flags = MF_BYCOMMAND | if en { MF_CHECKED } else { MF_UNCHECKED };
+            CheckMenuItem(menu, ID_DL_SL_TOGGLE, flags);
+        }
+        if !badge.is_null() {
+            let txt = if en {
+                format!("Speed Limit: {kbps} KB/s [ON]")
+            } else {
+                String::new()
+            };
+            set_window_text(badge, &txt);
+            InvalidateRect(badge, null(), 1);
+        }
+        if let Some(tip) = tip_opt {
+            update_tray_tip(main_hwnd, &tip);
+        }
+    }
+}
+
+fn sync_list_selection(lv: HWND) {
+    let mut indices = Vec::new();
+    let mut pos: isize = -1;
+    loop {
+        let next = unsafe { SendMessageW(lv, LVM_GETNEXTITEM, pos as usize, LVNI_SELECTED as isize) };
+        if next < 0 {
+            break;
+        }
+        indices.push(next as usize);
+        pos = next;
+    }
+    APP.with(|cell| {
+        if let Some(app) = cell.borrow_mut().as_mut() {
+            let ids: Vec<Uuid> = indices
+                .into_iter()
+                .filter_map(|i| app.displayed_ids.get(i).copied())
+                .collect();
+            app.selected_id = ids.first().copied();
+            app.selected_ids = ids;
+        }
+    });
 }
 
 unsafe extern "system" fn flat_close_proc(
@@ -996,15 +1178,25 @@ fn dispatch_command(hwnd: HWND, cmd_id: usize) {
                 SendMessageW(hwnd, WM_CLOSE, 0, 0);
             }
             ID_ITEM_RESUME => {
-                let id_opt = APP.with(|cell| {
+                let ids = APP.with(|cell| {
                     let mut opt = cell.borrow_mut();
                     let app = opt.as_mut().unwrap();
-                    let id = app.selected_id?;
-                    app.start_or_resume_id(id, false);
-                    Some(id)
+                    let sel = app.effective_selected_ids();
+                    let mut started = Vec::new();
+                    for id in sel {
+                        if let Some(d) = app.downloads.iter().find(|x| x.id == id) {
+                            if matches!(d.status, DownloadStatus::Paused | DownloadStatus::Queued | DownloadStatus::Error(_)) {
+                                app.start_or_resume_id(id, false);
+                                started.push(id);
+                            }
+                        }
+                    }
+                    started
                 });
-                if let Some(id) = id_opt {
-                    open_progress_window(id);
+                if ids.len() == 1 {
+                    open_progress_window(ids[0]);
+                }
+                if !ids.is_empty() {
                     refresh_main_list();
                 }
             }
@@ -1012,7 +1204,7 @@ fn dispatch_command(hwnd: HWND, cmd_id: usize) {
                 APP.with(|cell| {
                     let opt = cell.borrow();
                     if let Some(app) = opt.as_ref() {
-                        if let Some(id) = app.selected_id {
+                        for id in app.effective_selected_ids() {
                             app.manager.pause(id);
                         }
                     }
@@ -1023,7 +1215,8 @@ fn dispatch_command(hwnd: HWND, cmd_id: usize) {
                 APP.with(|cell| {
                     let mut opt = cell.borrow_mut();
                     let app = opt.as_mut().unwrap();
-                    if let Some(id) = app.selected_id.take() {
+                    let ids = app.effective_selected_ids();
+                    for id in ids {
                         app.manager.cancel(id);
                         if let Some(pw) = app.progress_wins.remove(&id) {
                             windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(pw.hwnd);
@@ -1035,8 +1228,10 @@ fn dispatch_command(hwnd: HWND, cmd_id: usize) {
                                 let _ = std::fs::remove_file(&item.save_path);
                             }
                         }
-                        app.dirty = true;
                     }
+                    app.selected_id = None;
+                    app.selected_ids.clear();
+                    app.dirty = true;
                 });
                 refresh_main_list();
             }
@@ -1069,41 +1264,90 @@ fn dispatch_command(hwnd: HWND, cmd_id: usize) {
                 }
             }
             ID_ITEM_REDOWNLOAD => {
-                let id_opt = APP.with(|cell| {
+                let ids = APP.with(|cell| {
                     let mut opt = cell.borrow_mut();
                     let app = opt.as_mut().unwrap();
-                    let id = app.selected_id?;
-                    if let Some(item) = app.downloads.iter_mut().find(|d| d.id == id) {
-                        let _ = std::fs::remove_file(item.part_path());
-                        item.downloaded = 0;
-                        item.segments.clear();
-                        item.status = DownloadStatus::Connecting;
-                        item.last_try = chrono::Local::now();
-                        let clone = item.clone();
-                        app.manager.start_or_resume(clone, app.settings.clone());
-                        app.dirty = true;
-                        Some(id)
-                    } else {
-                        None
+                    let sel = app.effective_selected_ids();
+                    let mut started = Vec::new();
+                    for id in sel {
+                        if let Some(item) = app.downloads.iter_mut().find(|d| d.id == id) {
+                            let _ = std::fs::remove_file(item.part_path());
+                            item.downloaded = 0;
+                            item.segments.clear();
+                            item.status = DownloadStatus::Connecting;
+                            item.last_try = chrono::Local::now();
+                            let clone = item.clone();
+                            app.manager.start_or_resume(clone, app.settings.clone());
+                            started.push(id);
+                        }
                     }
+                    if !started.is_empty() {
+                        app.dirty = true;
+                    }
+                    started
                 });
-                if let Some(id) = id_opt {
-                    open_progress_window(id);
+                if ids.len() == 1 {
+                    open_progress_window(ids[0]);
+                }
+                if !ids.is_empty() {
                     refresh_main_list();
                 }
             }
             ID_ITEM_COPY_URL => {
+                let urls = APP.with(|cell| {
+                    let opt = cell.borrow();
+                    let Some(app) = opt.as_ref() else { return String::new() };
+                    app.effective_selected_ids()
+                        .into_iter()
+                        .filter_map(|id| app.downloads.iter().find(|x| x.id == id).map(|d| d.url.as_str()))
+                        .collect::<Vec<_>>()
+                        .join("\r\n")
+                });
+                if !urls.is_empty() {
+                    if let Ok(mut cb) = arboard::Clipboard::new() {
+                        let _ = cb.set_text(urls);
+                    }
+                }
+            }
+            ID_ITEM_REFRESH_ADDR => {
+                let id_opt = APP.with(|c| c.borrow().as_ref().and_then(|a| a.selected_id));
+                if let Some(id) = id_opt {
+                    open_refresh_address_window(hwnd, id);
+                }
+            }
+            ID_ITEM_PROPERTIES => {
+                let id_opt = APP.with(|c| c.borrow().as_ref().and_then(|a| a.selected_id));
+                if let Some(id) = id_opt {
+                    open_properties_window(hwnd, id);
+                }
+            }
+            ID_DL_SL_TOGGLE => {
                 APP.with(|cell| {
-                    if let Some(app) = cell.borrow().as_ref() {
-                        if let Some(id) = app.selected_id {
-                            if let Some(d) = app.downloads.iter().find(|x| x.id == id) {
-                                if let Ok(mut cb) = arboard::Clipboard::new() {
-                                    let _ = cb.set_text(d.url.clone());
-                                }
-                            }
-                        }
+                    if let Some(app) = cell.borrow_mut().as_mut() {
+                        app.settings.speed_limiter.enabled = !app.settings.speed_limiter.enabled;
+                        app.sync_settings();
                     }
                 });
+                refresh_speed_limiter_ui();
+            }
+            ID_DL_SL_SETTINGS => {
+                open_speed_limiter_window(hwnd);
+            }
+            ID_VIEW_SEARCH => {
+                let se = APP.with(|c| c.borrow().as_ref().map(|a| a.search_edit_hwnd).unwrap_or(null_mut()));
+                if !se.is_null() {
+                    #[link(name = "user32")]
+                    extern "system" {
+                        fn SetFocus(hwnd: HWND) -> HWND;
+                    }
+                    SetFocus(se);
+                }
+            }
+            IDC_SEARCH_CLEAR => {
+                let se = APP.with(|c| c.borrow().as_ref().map(|a| a.search_edit_hwnd).unwrap_or(null_mut()));
+                if !se.is_null() {
+                    set_window_text(se, "");
+                }
             }
             ID_DL_STOP_ALL => {
                 APP.with(|cell| {
@@ -1248,8 +1492,36 @@ unsafe extern "system" fn main_wnd_proc(
             layout_main_children(hwnd);
             0
         }
+        WM_CTLCOLORSTATIC => {
+            let hdc = wparam as HDC;
+            let ctrl = lparam as HWND;
+            SetBkColor(hdc, rgb(240, 240, 240));
+            let badge = STATUS_BADGE_HWND.with(|c| c.get());
+            if !badge.is_null() && ctrl == badge {
+                SetTextColor(hdc, rgb(0, 102, 204));
+            } else {
+                SetTextColor(hdc, rgb(20, 20, 20));
+            }
+            BG_BRUSH.with(|b| b.get() as LRESULT)
+        }
         WM_COMMAND => {
             let id = wparam & 0xFFFF;
+            let notif = (wparam >> 16) & 0xFFFF;
+            if id == IDC_SEARCH_EDIT && notif == EN_CHANGE {
+                let se = lparam as HWND;
+                let q = get_window_text(se);
+                APP.with(|c| {
+                    if let Some(a) = c.borrow_mut().as_mut() {
+                        a.search_query = q;
+                    }
+                });
+                refresh_main_list();
+                return 0;
+            }
+            if id == IDC_STATUS_BADGE && notif == 0 {
+                open_speed_limiter_window(hwnd);
+                return 0;
+            }
             dispatch_command(hwnd, id);
             0
         }
@@ -1268,14 +1540,30 @@ unsafe extern "system" fn main_wnd_proc(
                 match hdr.code {
                     LVN_ITEMCHANGED => {
                         let nmlv = &*(lparam as *const NMLISTVIEW);
-                        if (nmlv.uNewState & 0x0002) != 0 && nmlv.iItem >= 0 {
-                            APP.with(|cell| {
-                                if let Some(app) = cell.borrow_mut().as_mut() {
-                                    app.selected_id = app.displayed_ids.get(nmlv.iItem as usize).copied();
-                                }
-                            });
+                        if ((nmlv.uOldState ^ nmlv.uNewState) & 0x0002) != 0 {
+                            sync_list_selection(hdr.hwndFrom);
                             let tb = APP.with(|c| c.borrow().as_ref().unwrap().toolbar_hwnd);
                             InvalidateRect(tb, null(), 0);
+                        }
+                    }
+                    LVN_KEYDOWN => {
+                        let kd = &*(lparam as *const NMLVKEYDOWN);
+                        if kd.w_vkey == 0x2E {
+                            dispatch_command(hwnd, ID_ITEM_REMOVE);
+                        } else if kd.w_vkey == b'A' as u16 && GetKeyState(0x11) < 0 {
+                            let count = SendMessageW(hdr.hwndFrom, LVM_GETITEMCOUNT, 0, 0);
+                            let mut item: LVITEMW = std::mem::zeroed();
+                            item.state = LVIS_SELECTED;
+                            item.stateMask = LVIS_SELECTED;
+                            for i in 0..count {
+                                SendMessageW(
+                                    hdr.hwndFrom,
+                                    LVM_SETITEMSTATE,
+                                    i as usize,
+                                    &item as *const _ as isize,
+                                );
+                            }
+                            sync_list_selection(hdr.hwndFrom);
                         }
                     }
                     LVN_COLUMNCLICK => {
@@ -1327,32 +1615,51 @@ unsafe extern "system" fn main_wnd_proc(
                     NM_RCLICK => {
                         let mut pt = POINT { x: 0, y: 0 };
                         GetCursorPos(&mut pt);
+                        sync_list_selection(hdr.hwndFrom);
                         let sel_info = APP.with(|cell| {
                             let opt = cell.borrow();
                             let app = opt.as_ref()?;
-                            let id = app.selected_id?;
-                            let d = app.downloads.iter().find(|x| x.id == id)?;
-                            Some((d.status == DownloadStatus::Complete, d.status.is_active()))
-                        });
-                        if let Some((is_done, is_act)) = sel_info {
-                            let menu = CreatePopupMenu();
-                            if is_done {
-                                AppendMenuW(menu, MF_STRING, ID_ITEM_OPEN, to_wide("Open").as_ptr());
-                                AppendMenuW(menu, MF_STRING, ID_ITEM_OPEN_FOLDER, to_wide("Open Folder").as_ptr());
-                            } else {
-                                AppendMenuW(menu, MF_STRING, ID_ITEM_PROGRESS, to_wide("Show Progress Window").as_ptr());
-                                if is_act {
-                                    AppendMenuW(menu, MF_STRING, ID_ITEM_STOP, to_wide("Stop Download").as_ptr());
-                                } else {
-                                    AppendMenuW(menu, MF_STRING, ID_ITEM_RESUME, to_wide("Resume Download").as_ptr());
-                                }
+                            let ids = app.effective_selected_ids();
+                            if ids.is_empty() {
+                                return None;
                             }
-                            AppendMenuW(menu, MF_SEPARATOR, 0, null());
-                            AppendMenuW(menu, MF_STRING, ID_ITEM_REDOWNLOAD, to_wide("Redownload").as_ptr());
-                            AppendMenuW(menu, MF_STRING, ID_ITEM_COPY_URL, to_wide("Copy URL").as_ptr());
-                            AppendMenuW(menu, MF_SEPARATOR, 0, null());
-                            AppendMenuW(menu, MF_STRING, ID_ITEM_REMOVE, to_wide("Remove from List").as_ptr());
-                            AppendMenuW(menu, MF_STRING, ID_ITEM_REMOVE_FILE, to_wide("Remove and Delete File").as_ptr());
+                            if ids.len() > 1 {
+                                return Some((ids.len(), false, false));
+                            }
+                            let d = app.downloads.iter().find(|x| x.id == ids[0])?;
+                            Some((1, d.status == DownloadStatus::Complete, d.status.is_active()))
+                        });
+                        if let Some((count, is_done, is_act)) = sel_info {
+                            let menu = CreatePopupMenu();
+                            if count > 1 {
+                                AppendMenuW(menu, MF_STRING, ID_ITEM_RESUME, to_wide(&format!("Resume Selected ({count})")).as_ptr());
+                                AppendMenuW(menu, MF_STRING, ID_ITEM_STOP, to_wide(&format!("Stop Selected ({count})")).as_ptr());
+                                AppendMenuW(menu, MF_STRING, ID_ITEM_COPY_URL, to_wide(&format!("Copy URLs ({count})")).as_ptr());
+                                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                                AppendMenuW(menu, MF_STRING, ID_ITEM_REMOVE, to_wide(&format!("Remove Selected ({count})")).as_ptr());
+                                AppendMenuW(menu, MF_STRING, ID_ITEM_REMOVE_FILE, to_wide(&format!("Remove & Delete Files ({count})")).as_ptr());
+                            } else {
+                                if is_done {
+                                    AppendMenuW(menu, MF_STRING, ID_ITEM_OPEN, to_wide("Open").as_ptr());
+                                    AppendMenuW(menu, MF_STRING, ID_ITEM_OPEN_FOLDER, to_wide("Open Folder").as_ptr());
+                                } else {
+                                    AppendMenuW(menu, MF_STRING, ID_ITEM_PROGRESS, to_wide("Show Progress Window").as_ptr());
+                                    if is_act {
+                                        AppendMenuW(menu, MF_STRING, ID_ITEM_STOP, to_wide("Stop Download").as_ptr());
+                                    } else {
+                                        AppendMenuW(menu, MF_STRING, ID_ITEM_RESUME, to_wide("Resume Download").as_ptr());
+                                    }
+                                    AppendMenuW(menu, MF_STRING, ID_ITEM_REFRESH_ADDR, to_wide("Refresh Download Address...").as_ptr());
+                                }
+                                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                                AppendMenuW(menu, MF_STRING, ID_ITEM_REDOWNLOAD, to_wide("Redownload").as_ptr());
+                                AppendMenuW(menu, MF_STRING, ID_ITEM_COPY_URL, to_wide("Copy URL").as_ptr());
+                                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                                AppendMenuW(menu, MF_STRING, ID_ITEM_PROPERTIES, to_wide("Properties...").as_ptr());
+                                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                                AppendMenuW(menu, MF_STRING, ID_ITEM_REMOVE, to_wide("Remove from List").as_ptr());
+                                AppendMenuW(menu, MF_STRING, ID_ITEM_REMOVE_FILE, to_wide("Remove and Delete File").as_ptr());
+                            }
                             TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, null());
                             DestroyMenu(menu);
                         }
@@ -1376,6 +1683,9 @@ unsafe extern "system" fn main_wnd_proc(
             }
 
             for req in captures {
+                if handle_browser_refresh_capture(req.clone()) {
+                    continue;
+                }
                 let clean_name = req.filename.as_deref().and_then(sanitize_filename_basename);
                 let show_dlg = APP.with(|c| {
                     c.borrow().as_ref().map(|a| a.settings.downloads.show_start_dialog).unwrap_or(true)
@@ -1465,11 +1775,14 @@ unsafe extern "system" fn main_wnd_proc(
                     let mut opt = cell.borrow_mut();
                     let app = opt.as_mut()?;
                     let active_cnt = app.downloads.iter().filter(|d| d.status.is_active()).count();
-                    let tip = if active_cnt == 0 {
+                    let mut tip = if active_cnt == 0 {
                         "Velocity 1.0".to_string()
                     } else {
                         format!("Velocity 1.0 - {active_cnt} active")
                     };
+                    if app.settings.speed_limiter.enabled {
+                        tip.push_str(&format!(" | Limit: {} KB/s", app.settings.speed_limiter.max_kb_per_sec));
+                    }
                     if tip != app.last_tray_tip {
                         app.last_tray_tip = tip.clone();
                         Some(tip)
@@ -1494,6 +1807,12 @@ unsafe extern "system" fn main_wnd_proc(
                     bring_window_to_front(hwnd);
                 }
                 WM_RBUTTONUP | WM_CONTEXTMENU => {
+                    let (sl_en, sl_kbps) = APP.with(|c| {
+                        c.borrow()
+                            .as_ref()
+                            .map(|a| (a.settings.speed_limiter.enabled, a.settings.speed_limiter.max_kb_per_sec))
+                            .unwrap_or((false, 512))
+                    });
                     let mut pt = POINT { x: 0, y: 0 };
                     GetCursorPos(&mut pt);
                     let menu = CreatePopupMenu();
@@ -1503,6 +1822,15 @@ unsafe extern "system" fn main_wnd_proc(
                     AppendMenuW(menu, MF_STRING, ID_FILE_ADD_URL, to_wide("Add new download...").as_ptr());
                     AppendMenuW(menu, MF_STRING, ID_DL_START_MAIN_Q, to_wide("Start Main Queue").as_ptr());
                     AppendMenuW(menu, MF_STRING, ID_DL_STOP_ALL, to_wide("Stop All Downloads").as_ptr());
+                    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                    let sl_flag = MF_STRING | if sl_en { MF_CHECKED } else { MF_UNCHECKED };
+                    AppendMenuW(
+                        menu,
+                        sl_flag,
+                        ID_DL_SL_TOGGLE,
+                        to_wide(&format!("Speed Limiter ({sl_kbps} KB/s)")).as_ptr(),
+                    );
+                    AppendMenuW(menu, MF_STRING, ID_DL_SL_SETTINGS, to_wide("Speed Limiter Settings...").as_ptr());
                     AppendMenuW(menu, MF_SEPARATOR, 0, null());
                     AppendMenuW(menu, MF_STRING, ID_DL_OPTIONS, to_wide("Options...").as_ptr());
                     AppendMenuW(menu, MF_STRING, ID_DL_SCHEDULER, to_wide("Scheduler...").as_ptr());

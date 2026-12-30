@@ -87,14 +87,25 @@ struct ActiveTask {
 pub struct DownloadManager {
     runtime: tokio::runtime::Handle,
     tasks: Arc<Mutex<HashMap<Uuid, ActiveTask>>>,
+    global_speed_limit_kbps: Arc<AtomicU64>,
+    global_throttle: SharedThrottle,
 }
 
 impl DownloadManager {
     pub fn new(runtime: tokio::runtime::Handle) -> Self {
+        let global_speed_limit_kbps = Arc::new(AtomicU64::new(0));
+        let global_throttle = SharedThrottle::new(global_speed_limit_kbps.clone());
         Self {
             runtime,
             tasks: Arc::new(Mutex::new(HashMap::new())),
+            global_speed_limit_kbps,
+            global_throttle,
         }
+    }
+
+    pub fn set_global_speed_limit(&self, enabled: bool, max_kb_per_sec: u64) {
+        let val = if enabled { max_kb_per_sec } else { 0 };
+        self.global_speed_limit_kbps.store(val, Ordering::Relaxed);
     }
 
     pub fn is_running(&self, id: Uuid) -> bool {
@@ -189,12 +200,14 @@ impl DownloadManager {
             );
         }
 
+        let global_throttle = self.global_throttle.clone();
         self.runtime.spawn(async move {
             let res = run_download_job(
                 item,
                 settings,
                 control_rx,
                 speed_limit_kbps,
+                global_throttle,
                 snapshot.clone(),
             )
             .await;
@@ -686,6 +699,7 @@ async fn run_download_job(
     settings: AppSettings,
     control_rx: watch::Receiver<ControlSignal>,
     speed_limit_kbps: Arc<AtomicU64>,
+    global_throttle: SharedThrottle,
     snapshot: Arc<Mutex<LiveSnapshot>>,
 ) -> Result<(), String> {
     let client = build_client(&settings)?;
@@ -695,7 +709,15 @@ async fn run_download_job(
         || low_url.contains(".m3u8")
         || low_url.contains(".mpd");
     if is_stream {
-        return run_ytdlp_download_job(item, settings, client, control_rx, snapshot).await;
+        return run_ytdlp_download_job(
+            item,
+            settings,
+            client,
+            control_rx,
+            global_throttle,
+            snapshot,
+        )
+        .await;
     }
 
     let extra = ExtraRequestHeaders {
@@ -839,6 +861,7 @@ async fn run_download_job(
                     downloaded += len;
                     session_bytes.fetch_add(len, Ordering::Relaxed);
                     throttle.consume(len).await;
+                    global_throttle.consume(len).await;
 
                     let now = Instant::now();
                     if now.duration_since(last_tick) >= Duration::from_millis(100) {
@@ -957,6 +980,7 @@ async fn run_download_job(
         let ctrl_c = control_rx.clone();
         let err_c = error_slot.clone();
         let throttle_c = throttle.clone();
+        let global_throttle_c = global_throttle.clone();
         let sess_c = session_bytes.clone();
         let workers_c = active_workers.clone();
 
@@ -1011,6 +1035,7 @@ async fn run_download_job(
                     &segs_c,
                     &ctrl_c,
                     &throttle_c,
+                    &global_throttle_c,
                     &sess_c,
                     quota_enabled,
                     quota_limit_bytes,
@@ -1176,6 +1201,7 @@ async fn download_segment(
     segs_shared: &Arc<Mutex<Vec<SegmentProgress>>>,
     control_rx: &watch::Receiver<ControlSignal>,
     throttle: &SharedThrottle,
+    global_throttle: &SharedThrottle,
     session_bytes: &Arc<AtomicU64>,
     quota_enabled: bool,
     quota_limit_bytes: u64,
@@ -1303,6 +1329,7 @@ async fn download_segment(
                     };
 
                     throttle.consume(take_len).await;
+                    global_throttle.consume(take_len).await;
                     if done {
                         return Ok(());
                     }
@@ -1491,6 +1518,21 @@ mod tests {
 
         assert!(parse_yt_progress_line("[download] 10% of 50MiB").is_none());
     }
+
+    #[tokio::test]
+    async fn test_shared_throttle_disabled_and_enabled() {
+        let limit = Arc::new(AtomicU64::new(0));
+        let throttle = SharedThrottle::new(limit.clone());
+
+        let t0 = Instant::now();
+        throttle.consume(15 * 1024).await;
+        assert!(t0.elapsed() < Duration::from_millis(100));
+
+        limit.store(10, Ordering::Relaxed);
+        let t1 = Instant::now();
+        throttle.consume(15 * 1024).await;
+        assert!(t1.elapsed() >= Duration::from_millis(200));
+    }
 }
 
 fn parse_yt_progress_line(line: &str) -> Option<(u64, Option<u64>, f64, Option<u64>)> {
@@ -1521,6 +1563,7 @@ async fn run_ytdlp_download_job(
     settings: AppSettings,
     client: Client,
     mut control_rx: watch::Receiver<ControlSignal>,
+    global_throttle: SharedThrottle,
     snapshot: Arc<Mutex<LiveSnapshot>>,
 ) -> Result<(), String> {
     use std::process::Stdio;
@@ -1592,6 +1635,24 @@ async fn run_ytdlp_download_job(
 
     if !item.yt_audio_only && ffmpeg_dir.is_some() {
         cmd.arg("--merge-output-format").arg("mp4");
+    }
+    let item_limit = if item.speed_limit.enabled && item.speed_limit.max_kb_per_sec > 0 {
+        Some(item.speed_limit.max_kb_per_sec)
+    } else {
+        None
+    };
+    let glob_limit = {
+        let v = global_throttle.limit_kbps.load(Ordering::Relaxed);
+        if v > 0 { Some(v) } else { None }
+    };
+    let eff_limit = match (item_limit, glob_limit) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    if let Some(kbps) = eff_limit {
+        cmd.arg("--limit-rate").arg(format!("{kbps}K"));
     }
     if let Some(ref fdir) = ffmpeg_dir {
         cmd.arg("--ffmpeg-location").arg(fdir.to_string_lossy().to_string());

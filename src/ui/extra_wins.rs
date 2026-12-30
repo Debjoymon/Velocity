@@ -1,5 +1,5 @@
-use crate::bridge::BatchCaptureRequest;
-use crate::model::{detect_category, format_size};
+use crate::bridge::{BatchCaptureRequest, CaptureRequest};
+use crate::model::{detect_category, format_size, DownloadStatus};
 use crate::storage::{
     extension_dir, is_extension_installed_in_browser, open_browser_extensions_page, open_file,
     open_folder, sync_embedded_extension,
@@ -8,7 +8,10 @@ use crate::ui::download_info_win::open_download_info_window;
 use crate::ui::main_win::refresh_main_list;
 use crate::ui::progress_win::open_progress_window;
 use crate::ui::raster::file_icon_kind_for;
-use crate::ui::state::{BatchWinState, SchedulerWinState, APP, BG_BRUSH};
+use crate::ui::state::{
+    BatchWinState, PropertiesWinState, RefreshAddrWinState, SchedulerWinState,
+    SpeedLimiterWinState, APP, BG_BRUSH,
+};
 use crate::ui::win32_util::{
     bring_window_to_front, center_rect, create_child, get_hinstance, get_window_text, lv_add_col,
     lv_insert_row, lv_set_subitem, rgb, set_window_text, to_wide,
@@ -1094,6 +1097,931 @@ unsafe extern "system" fn batch_proc(
             APP.with(|c| {
                 if let Some(a) = c.borrow_mut().as_mut() {
                     a.batch_win = None;
+                }
+            });
+            DestroyWindow(hwnd);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+// ---------- Download Properties Window ----------
+const IDC_PROP_REFRESH: usize = 5401;
+const IDC_PROP_BROWSE: usize = 5402;
+const IDC_PROP_OPEN_DIR: usize = 5403;
+const IDC_PROP_OK: usize = 5404;
+const IDC_PROP_CANCEL: usize = 5405;
+
+pub fn open_properties_window(_owner: HWND, id: Uuid) {
+    let existing = APP.with(|c| {
+        c.borrow()
+            .as_ref()
+            .and_then(|a| a.properties_win.as_ref().map(|p| (p.hwnd, p.item_id)))
+    });
+    if let Some((h, eid)) = existing {
+        if eid == id {
+            bring_window_to_front(h);
+            return;
+        }
+        APP.with(|c| {
+            if let Some(a) = c.borrow_mut().as_mut() {
+                a.properties_win = None;
+            }
+        });
+        unsafe { DestroyWindow(h) };
+    }
+
+    let snap = APP.with(|c| {
+        let opt = c.borrow();
+        let a = opt.as_ref()?;
+        let item = a.downloads.iter().find(|d| d.id == id)?.clone();
+        let kind = file_icon_kind_for(&item.file_name);
+        let cats = a.settings.all_categories();
+        Some((
+            item,
+            cats,
+            a.font_opt,
+            a.font_opt_bold,
+            a.icons.app_icon_small,
+            a.icons.file_48(kind),
+        ))
+    });
+    let Some((item, cats, font, font_bold, icon_sm, file_icon)) = snap else {
+        return;
+    };
+
+    let hinst = get_hinstance();
+    let cls = to_wide("VelocityPropertiesWnd");
+    unsafe {
+        RegisterClassExW(&WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(properties_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: null_mut(),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: CreateSolidBrush(rgb(240, 240, 240)),
+            lpszMenuName: null(),
+            lpszClassName: cls.as_ptr(),
+            hIconSm: null_mut(),
+        });
+
+        let w = 548;
+        let h = 468;
+        let (x, y) = center_rect(w, h);
+        let hwnd = CreateWindowExW(
+            0,
+            cls.as_ptr(),
+            to_wide("Download Properties").as_ptr(),
+            WS_CAPTION | WS_SYSMENU,
+            x,
+            y,
+            w,
+            h,
+            null_mut(),
+            null_mut(),
+            hinst,
+            null_mut(),
+        );
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, icon_sm as isize);
+
+        let ic = create_child(0, "STATIC", "", WS_CHILD | WS_VISIBLE | SS_ICON, 16, 14, 48, 48, hwnd, 0, font);
+        SendMessageW(ic, STM_SETICON, file_icon as usize, 0);
+
+        create_child(
+            0,
+            "STATIC",
+            &item.file_name,
+            WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
+            74,
+            16,
+            450,
+            20,
+            hwnd,
+            0,
+            font_bold,
+        );
+        let size_txt = item.total_size.map(format_size).unwrap_or_else(|| "Unknown".to_string());
+        let info_line = format!(
+            "Status: {}   |   {} / {}   |   Last try: {}",
+            item.status.display_text(item.downloaded, item.total_size),
+            format_size(item.downloaded),
+            size_txt,
+            item.last_try_short()
+        );
+        create_child(0, "STATIC", &info_line, WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 74, 38, 450, 18, hwnd, 0, font);
+
+        create_child(0, "STATIC", "Address:", WS_CHILD | WS_VISIBLE, 16, 76, 80, 18, hwnd, 0, font);
+        let url_edit = create_child(
+            0,
+            "EDIT",
+            &item.url,
+            WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL as u32,
+            102,
+            73,
+            336,
+            23,
+            hwnd,
+            0,
+            font,
+        );
+        create_child(0, "BUTTON", "Refresh...", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 444, 72, 80, 24, hwnd, IDC_PROP_REFRESH, font);
+
+        create_child(0, "STATIC", "Referer:", WS_CHILD | WS_VISIBLE, 16, 108, 80, 18, hwnd, 0, font);
+        let ref_edit = create_child(
+            0,
+            "EDIT",
+            item.referer.as_deref().unwrap_or(""),
+            WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL as u32,
+            102,
+            105,
+            422,
+            23,
+            hwnd,
+            0,
+            font,
+        );
+
+        create_child(0, "STATIC", "Category:", WS_CHILD | WS_VISIBLE, 16, 140, 80, 18, hwnd, 0, font);
+        let cat_combo = create_child(
+            0,
+            "COMBOBOX",
+            "",
+            WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST as u32,
+            102,
+            137,
+            200,
+            200,
+            hwnd,
+            0,
+            font,
+        );
+        let mut sel_cat = 0usize;
+        for (i, c) in cats.iter().enumerate() {
+            let cw = to_wide(c);
+            SendMessageW(cat_combo, CB_ADDSTRING, 0, cw.as_ptr() as isize);
+            if c.eq_ignore_ascii_case(&item.category) {
+                sel_cat = i;
+            }
+        }
+        SendMessageW(cat_combo, CB_SETCURSEL, sel_cat, 0);
+
+        create_child(0, "STATIC", "Save As:", WS_CHILD | WS_VISIBLE, 16, 174, 80, 18, hwnd, 0, font);
+        let save_edit = create_child(
+            0,
+            "EDIT",
+            &item.save_path.to_string_lossy(),
+            WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL as u32,
+            102,
+            171,
+            378,
+            23,
+            hwnd,
+            0,
+            font,
+        );
+        create_child(0, "BUTTON", "...", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 486, 170, 38, 24, hwnd, IDC_PROP_BROWSE, font);
+
+        create_child(0, "STATIC", "Description:", WS_CHILD | WS_VISIBLE, 16, 206, 80, 18, hwnd, 0, font);
+        let desc_edit = create_child(
+            0,
+            "EDIT",
+            &item.description,
+            WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL as u32,
+            102,
+            203,
+            422,
+            23,
+            hwnd,
+            0,
+            font,
+        );
+
+        create_child(0, "BUTTON", "Authorization", WS_CHILD | WS_VISIBLE | BS_GROUPBOX as u32, 16, 238, 508, 66, hwnd, 0, font);
+        create_child(0, "STATIC", "Login:", WS_CHILD | WS_VISIBLE, 30, 265, 50, 18, hwnd, 0, font);
+        let user_edit = create_child(
+            0,
+            "EDIT",
+            item.auth_user.as_deref().unwrap_or(""),
+            WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL as u32,
+            82,
+            262,
+            168,
+            23,
+            hwnd,
+            0,
+            font,
+        );
+        create_child(0, "STATIC", "Password:", WS_CHILD | WS_VISIBLE, 264, 265, 62, 18, hwnd, 0, font);
+        let pass_edit = create_child(
+            0,
+            "EDIT",
+            item.auth_pass.as_deref().unwrap_or(""),
+            WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32,
+            330,
+            262,
+            178,
+            23,
+            hwnd,
+            0,
+            font,
+        );
+
+        create_child(0, "BUTTON", "Session Details", WS_CHILD | WS_VISIBLE | BS_GROUPBOX as u32, 16, 314, 508, 68, hwnd, 0, font);
+        let res_txt = if item.resume_capable { "Yes" } else { "No" };
+        let ck_txt = match item.cookies.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(c) => format!("Captured ({} chars)", c.len()),
+            None => "None".to_string(),
+        };
+        let meta1 = format!("Resume capability: {}   |   Segments: {}", res_txt, item.segments.len());
+        let meta2 = format!("Cookies: {}", ck_txt);
+        create_child(0, "STATIC", &meta1, WS_CHILD | WS_VISIBLE, 30, 336, 476, 18, hwnd, 0, font);
+        create_child(0, "STATIC", &meta2, WS_CHILD | WS_VISIBLE, 30, 356, 476, 18, hwnd, 0, font);
+
+        create_child(0, "BUTTON", "Open Folder", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 16, 396, 102, 26, hwnd, IDC_PROP_OPEN_DIR, font);
+        create_child(0, "BUTTON", "OK", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON as u32, 352, 396, 82, 26, hwnd, IDC_PROP_OK, font);
+        create_child(0, "BUTTON", "Cancel", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 442, 396, 82, 26, hwnd, IDC_PROP_CANCEL, font);
+
+        APP.with(|c| {
+            if let Some(a) = c.borrow_mut().as_mut() {
+                a.properties_win = Some(PropertiesWinState {
+                    hwnd,
+                    item_id: id,
+                    url_edit,
+                    ref_edit,
+                    cat_combo,
+                    save_edit,
+                    desc_edit,
+                    user_edit,
+                    pass_edit,
+                });
+            }
+        });
+        bring_window_to_front(hwnd);
+    }
+}
+
+unsafe extern "system" fn properties_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_CTLCOLORSTATIC => {
+            let hdc = wparam as HDC;
+            SetBkColor(hdc, rgb(240, 240, 240));
+            SetTextColor(hdc, rgb(20, 20, 20));
+            BG_BRUSH.with(|b| b.get() as LRESULT)
+        }
+        WM_COMMAND => {
+            match wparam & 0xFFFF {
+                IDC_PROP_REFRESH => {
+                    let info = APP.with(|c| {
+                        let opt = c.borrow();
+                        let a = opt.as_ref()?;
+                        let pw = a.properties_win.as_ref()?;
+                        Some((a.main_hwnd, pw.item_id))
+                    });
+                    if let Some((main_hwnd, item_id)) = info {
+                        APP.with(|c| {
+                            if let Some(a) = c.borrow_mut().as_mut() {
+                                a.properties_win = None;
+                            }
+                        });
+                        DestroyWindow(hwnd);
+                        open_refresh_address_window(main_hwnd, item_id);
+                    }
+                }
+                IDC_PROP_BROWSE => {
+                    let cur = APP.with(|c| {
+                        c.borrow()
+                            .as_ref()
+                            .and_then(|a| a.properties_win.as_ref().map(|p| p.save_edit))
+                    });
+                    if let Some(se) = cur {
+                        let cur_path = get_window_text(se);
+                        let p = PathBuf::from(&cur_path);
+                        let mut dlg = rfd::FileDialog::new();
+                        if let Some(dir) = p.parent() {
+                            dlg = dlg.set_directory(dir);
+                        }
+                        if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                            dlg = dlg.set_file_name(name);
+                        }
+                        if let Some(chosen) = dlg.save_file() {
+                            set_window_text(se, &chosen.to_string_lossy());
+                        }
+                    }
+                }
+                IDC_PROP_OPEN_DIR => {
+                    let se_opt = APP.with(|c| {
+                        c.borrow()
+                            .as_ref()
+                            .and_then(|a| a.properties_win.as_ref().map(|p| p.save_edit))
+                    });
+                    if let Some(se) = se_opt {
+                        let p = PathBuf::from(get_window_text(se));
+                        open_folder(&p);
+                    }
+                }
+                IDC_PROP_OK => {
+                    let handles = APP.with(|c| {
+                        let opt = c.borrow();
+                        let pw = opt.as_ref()?.properties_win.as_ref()?;
+                        Some((
+                            pw.item_id,
+                            pw.url_edit,
+                            pw.ref_edit,
+                            pw.cat_combo,
+                            pw.save_edit,
+                            pw.desc_edit,
+                            pw.user_edit,
+                            pw.pass_edit,
+                        ))
+                    });
+                    if let Some((item_id, ue, re, cc, se, de, uie, pie)) = handles {
+                        let new_url = get_window_text(ue).trim().to_string();
+                        let new_ref = get_window_text(re).trim().to_string();
+                        let cat_idx = SendMessageW(cc, CB_GETCURSEL, 0, 0) as usize;
+                        let new_save = get_window_text(se).trim().to_string();
+                        let new_desc = get_window_text(de);
+                        let new_user = get_window_text(uie).trim().to_string();
+                        let new_pass = get_window_text(pie);
+
+                        APP.with(|c| {
+                            if let Some(a) = c.borrow_mut().as_mut() {
+                                let cats = a.settings.all_categories();
+                                if let Some(item) = a.downloads.iter_mut().find(|d| d.id == item_id) {
+                                    if !new_url.is_empty() && new_url != item.url {
+                                        item.url = new_url;
+                                        item.final_url = None;
+                                    }
+                                    item.referer = if new_ref.is_empty() { None } else { Some(new_ref) };
+                                    if let Some(cat) = cats.get(cat_idx) {
+                                        item.category = cat.clone();
+                                    }
+                                    if !item.status.is_active() && !new_save.is_empty() {
+                                        let pb = PathBuf::from(&new_save);
+                                        if let Some(name) = pb.file_name().map(|s| s.to_string_lossy().to_string()) {
+                                            item.file_name = name;
+                                        }
+                                        item.save_path = pb;
+                                    }
+                                    item.description = new_desc;
+                                    item.auth_user = if new_user.is_empty() { None } else { Some(new_user) };
+                                    item.auth_pass = if new_pass.is_empty() { None } else { Some(new_pass) };
+                                }
+                                a.properties_win = None;
+                                a.dirty = true;
+                                a.save_all();
+                            }
+                        });
+                        DestroyWindow(hwnd);
+                        refresh_main_list();
+                    }
+                }
+                IDC_PROP_CANCEL => {
+                    SendMessageW(hwnd, WM_CLOSE, 0, 0);
+                }
+                _ => {}
+            }
+            0
+        }
+        WM_CLOSE => {
+            APP.with(|c| {
+                if let Some(a) = c.borrow_mut().as_mut() {
+                    a.properties_win = None;
+                }
+            });
+            DestroyWindow(hwnd);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+// ---------- Refresh Download Address Window ----------
+const IDC_RF_OPEN_PAGE: usize = 5501;
+const IDC_RF_OK: usize = 5502;
+const IDC_RF_CANCEL: usize = 5503;
+
+pub fn handle_browser_refresh_capture(req: CaptureRequest) -> bool {
+    let info = APP.with(|c| {
+        c.borrow()
+            .as_ref()
+            .and_then(|a| a.refresh_addr_win.as_ref().map(|rw| (rw.hwnd, rw.item_id, rw.resume_chk)))
+    });
+    let Some((hwnd, item_id, resume_chk)) = info else {
+        return false;
+    };
+    let start_now = unsafe { SendMessageW(resume_chk, BM_GETCHECK, 0, 0) == BST_CHECKED as isize };
+    APP.with(|c| {
+        if let Some(a) = c.borrow_mut().as_mut() {
+            a.refresh_addr_win = None;
+            a.apply_refreshed_address(
+                item_id,
+                req.url,
+                req.referer,
+                req.user_agent,
+                req.cookies,
+                start_now,
+            );
+        }
+    });
+    unsafe { DestroyWindow(hwnd) };
+    refresh_main_list();
+    if start_now {
+        open_progress_window(item_id);
+    }
+    true
+}
+
+pub fn open_refresh_address_window(_owner: HWND, id: Uuid) {
+    let existing = APP.with(|c| {
+        c.borrow()
+            .as_ref()
+            .and_then(|a| a.refresh_addr_win.as_ref().map(|rw| rw.hwnd))
+    });
+    if let Some(h) = existing {
+        APP.with(|c| {
+            if let Some(a) = c.borrow_mut().as_mut() {
+                a.refresh_addr_win = None;
+            }
+        });
+        unsafe { DestroyWindow(h) };
+    }
+
+    let snap = APP.with(|c| {
+        let opt = c.borrow();
+        let a = opt.as_ref()?;
+        let item = a.downloads.iter().find(|d| d.id == id)?.clone();
+        Some((item, a.font_opt, a.font_opt_bold, a.icons.app_icon_small))
+    });
+    let Some((item, font, font_bold, icon_sm)) = snap else {
+        return;
+    };
+
+    let hinst = get_hinstance();
+    let cls = to_wide("VelocityRefreshAddrWnd");
+    unsafe {
+        RegisterClassExW(&WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(refresh_addr_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: null_mut(),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: CreateSolidBrush(rgb(240, 240, 240)),
+            lpszMenuName: null(),
+            lpszClassName: cls.as_ptr(),
+            hIconSm: null_mut(),
+        });
+
+        let w = 560;
+        let h = 322;
+        let (x, y) = center_rect(w, h);
+        let hwnd = CreateWindowExW(
+            0,
+            cls.as_ptr(),
+            to_wide("Refresh Download Address").as_ptr(),
+            WS_CAPTION | WS_SYSMENU,
+            x,
+            y,
+            w,
+            h,
+            null_mut(),
+            null_mut(),
+            hinst,
+            null_mut(),
+        );
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, icon_sm as isize);
+
+        create_child(0, "STATIC", &item.file_name, WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 16, 14, 514, 20, hwnd, 0, font_bold);
+        let tot_txt = item.total_size.map(format_size).unwrap_or_else(|| "Unknown".to_string());
+        let prog_txt = format!(
+            "{} / {} downloaded — existing .vdm.part will be resumed from current offset.",
+            format_size(item.downloaded),
+            tot_txt
+        );
+        create_child(0, "STATIC", &prog_txt, WS_CHILD | WS_VISIBLE, 16, 36, 514, 18, hwnd, 0, font);
+        let status_lbl = create_child(
+            0,
+            "STATIC",
+            "Waiting for browser capture OR paste the new download link below:",
+            WS_CHILD | WS_VISIBLE,
+            16,
+            60,
+            514,
+            18,
+            hwnd,
+            0,
+            font,
+        );
+        create_child(
+            0,
+            "BUTTON",
+            "Open Source Page in Browser",
+            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32,
+            16,
+            84,
+            210,
+            25,
+            hwnd,
+            IDC_RF_OPEN_PAGE,
+            font,
+        );
+
+        let prefill_url = crate::bridge::read_clipboard_url()
+            .filter(|u| u != &item.url)
+            .unwrap_or_else(|| item.url.clone());
+
+        create_child(0, "STATIC", "New URL:", WS_CHILD | WS_VISIBLE, 16, 124, 72, 18, hwnd, 0, font);
+        let url_edit = create_child(
+            0,
+            "EDIT",
+            &prefill_url,
+            WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL as u32,
+            92,
+            121,
+            438,
+            23,
+            hwnd,
+            0,
+            font,
+        );
+        create_child(0, "STATIC", "Referer:", WS_CHILD | WS_VISIBLE, 16, 156, 72, 18, hwnd, 0, font);
+        let ref_edit = create_child(
+            0,
+            "EDIT",
+            item.referer.as_deref().unwrap_or(""),
+            WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL as u32,
+            92,
+            153,
+            438,
+            23,
+            hwnd,
+            0,
+            font,
+        );
+        create_child(0, "STATIC", "Cookies:", WS_CHILD | WS_VISIBLE, 16, 188, 72, 18, hwnd, 0, font);
+        let cookies_edit = create_child(
+            0,
+            "EDIT",
+            item.cookies.as_deref().unwrap_or(""),
+            WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL as u32,
+            92,
+            185,
+            438,
+            23,
+            hwnd,
+            0,
+            font,
+        );
+
+        let resume_chk = create_child(
+            0,
+            "BUTTON",
+            "Resume download immediately after updating address",
+            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX as u32,
+            92,
+            218,
+            380,
+            20,
+            hwnd,
+            0,
+            font,
+        );
+        SendMessageW(resume_chk, BM_SETCHECK, BST_CHECKED as usize, 0);
+
+        create_child(0, "BUTTON", "OK", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON as u32, 358, 250, 82, 26, hwnd, IDC_RF_OK, font);
+        create_child(0, "BUTTON", "Cancel", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 448, 250, 82, 26, hwnd, IDC_RF_CANCEL, font);
+
+        APP.with(|c| {
+            if let Some(a) = c.borrow_mut().as_mut() {
+                a.refresh_addr_win = Some(RefreshAddrWinState {
+                    hwnd,
+                    item_id: id,
+                    url_edit,
+                    ref_edit,
+                    cookies_edit,
+                    resume_chk,
+                    status_lbl,
+                });
+            }
+        });
+        bring_window_to_front(hwnd);
+    }
+}
+
+unsafe extern "system" fn refresh_addr_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_CTLCOLORSTATIC => {
+            let hdc = wparam as HDC;
+            SetBkColor(hdc, rgb(240, 240, 240));
+            SetTextColor(hdc, rgb(20, 20, 20));
+            BG_BRUSH.with(|b| b.get() as LRESULT)
+        }
+        WM_COMMAND => {
+            match wparam & 0xFFFF {
+                IDC_RF_OPEN_PAGE => {
+                    let target = APP.with(|c| {
+                        let opt = c.borrow();
+                        let a = opt.as_ref()?;
+                        let rw = a.refresh_addr_win.as_ref()?;
+                        let item = a.downloads.iter().find(|d| d.id == rw.item_id)?;
+                        Some(
+                            item.referer
+                                .clone()
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or_else(|| item.url.clone()),
+                        )
+                    });
+                    if let Some(url) = target {
+                        let _ = open::that(url);
+                    }
+                }
+                IDC_RF_OK => {
+                    let handles = APP.with(|c| {
+                        let opt = c.borrow();
+                        let rw = opt.as_ref()?.refresh_addr_win.as_ref()?;
+                        Some((rw.item_id, rw.url_edit, rw.ref_edit, rw.cookies_edit, rw.resume_chk))
+                    });
+                    if let Some((item_id, ue, re, ce, rchk)) = handles {
+                        let new_url = get_window_text(ue).trim().to_string();
+                        if !new_url.starts_with("http://") && !new_url.starts_with("https://") {
+                            MessageBoxW(
+                                hwnd,
+                                to_wide("Please enter a valid http:// or https:// download URL.").as_ptr(),
+                                to_wide("Refresh Download Address").as_ptr(),
+                                MB_OK | MB_ICONINFORMATION,
+                            );
+                            return 0;
+                        }
+                        let new_ref = get_window_text(re).trim().to_string();
+                        let new_ck = get_window_text(ce).trim().to_string();
+                        let start_now = SendMessageW(rchk, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
+                        APP.with(|c| {
+                            if let Some(a) = c.borrow_mut().as_mut() {
+                                a.refresh_addr_win = None;
+                                a.apply_refreshed_address(
+                                    item_id,
+                                    new_url,
+                                    if new_ref.is_empty() { None } else { Some(new_ref) },
+                                    None,
+                                    if new_ck.is_empty() { None } else { Some(new_ck) },
+                                    start_now,
+                                );
+                            }
+                        });
+                        DestroyWindow(hwnd);
+                        refresh_main_list();
+                        if start_now {
+                            open_progress_window(item_id);
+                        }
+                    }
+                }
+                IDC_RF_CANCEL => {
+                    SendMessageW(hwnd, WM_CLOSE, 0, 0);
+                }
+                _ => {}
+            }
+            0
+        }
+        WM_CLOSE => {
+            APP.with(|c| {
+                if let Some(a) = c.borrow_mut().as_mut() {
+                    a.refresh_addr_win = None;
+                }
+            });
+            DestroyWindow(hwnd);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+// ---------- Global Speed Limiter Settings Window ----------
+const IDC_SLG_ENABLE: usize = 5601;
+const IDC_SLG_KBPS: usize = 5602;
+const IDC_SLG_P1: usize = 5611;
+const IDC_SLG_P2: usize = 5612;
+const IDC_SLG_P3: usize = 5613;
+const IDC_SLG_P4: usize = 5614;
+const IDC_SLG_P5: usize = 5615;
+const IDC_SLG_OK: usize = 5620;
+const IDC_SLG_CANCEL: usize = 5621;
+
+pub fn open_speed_limiter_window(_owner: HWND) {
+    let existing = APP.with(|c| {
+        c.borrow()
+            .as_ref()
+            .and_then(|a| a.speed_limiter_win.as_ref().map(|s| s.hwnd))
+    });
+    if let Some(h) = existing {
+        bring_window_to_front(h);
+        return;
+    }
+
+    let (enabled, kbps, font, font_bold, icon_sm) = APP.with(|c| {
+        let opt = c.borrow();
+        let a = opt.as_ref().unwrap();
+        (
+            a.settings.speed_limiter.enabled,
+            a.settings.speed_limiter.max_kb_per_sec,
+            a.font_opt,
+            a.font_opt_bold,
+            a.icons.app_icon_small,
+        )
+    });
+
+    let hinst = get_hinstance();
+    let cls = to_wide("VelocitySpeedLimiterWnd");
+    unsafe {
+        RegisterClassExW(&WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(speed_limiter_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: null_mut(),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: CreateSolidBrush(rgb(240, 240, 240)),
+            lpszMenuName: null(),
+            lpszClassName: cls.as_ptr(),
+            hIconSm: null_mut(),
+        });
+
+        let w = 416;
+        let h = 212;
+        let (x, y) = center_rect(w, h);
+        let hwnd = CreateWindowExW(
+            0,
+            cls.as_ptr(),
+            to_wide("Speed Limiter Settings").as_ptr(),
+            WS_CAPTION | WS_SYSMENU,
+            x,
+            y,
+            w,
+            h,
+            null_mut(),
+            null_mut(),
+            hinst,
+            null_mut(),
+        );
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, icon_sm as isize);
+
+        create_child(0, "STATIC", "Global Download Speed Limiter", WS_CHILD | WS_VISIBLE, 16, 14, 370, 20, hwnd, 0, font_bold);
+        let enable_chk = create_child(
+            0,
+            "BUTTON",
+            "Turn on Global Speed Limiter",
+            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX as u32,
+            16,
+            40,
+            300,
+            20,
+            hwnd,
+            IDC_SLG_ENABLE,
+            font,
+        );
+        SendMessageW(enable_chk, BM_SETCHECK, if enabled { BST_CHECKED } else { BST_UNCHECKED } as usize, 0);
+
+        create_child(0, "STATIC", "Maximum download speed:", WS_CHILD | WS_VISIBLE, 16, 72, 160, 18, hwnd, 0, font);
+        let kbps_edit = create_child(
+            0,
+            "EDIT",
+            &kbps.to_string(),
+            WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL as u32,
+            178,
+            69,
+            96,
+            23,
+            hwnd,
+            IDC_SLG_KBPS,
+            font,
+        );
+        create_child(0, "STATIC", "KBytes/sec", WS_CHILD | WS_VISIBLE, 282, 72, 90, 18, hwnd, 0, font);
+
+        create_child(0, "STATIC", "Quick presets:", WS_CHILD | WS_VISIBLE, 16, 102, 120, 16, hwnd, 0, font);
+        let presets: [(usize, &str); 5] = [
+            (IDC_SLG_P1, "256 KB/s"),
+            (IDC_SLG_P2, "512 KB/s"),
+            (IDC_SLG_P3, "1 MB/s"),
+            (IDC_SLG_P4, "2 MB/s"),
+            (IDC_SLG_P5, "5 MB/s"),
+        ];
+        for (i, (pid, lbl)) in presets.iter().enumerate() {
+            create_child(
+                0,
+                "BUTTON",
+                lbl,
+                WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32,
+                16 + (i as i32) * 75,
+                120,
+                70,
+                23,
+                hwnd,
+                *pid,
+                font,
+            );
+        }
+
+        create_child(0, "BUTTON", "OK", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON as u32, 214, 152, 82, 26, hwnd, IDC_SLG_OK, font);
+        create_child(0, "BUTTON", "Cancel", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 304, 152, 82, 26, hwnd, IDC_SLG_CANCEL, font);
+
+        APP.with(|c| {
+            if let Some(a) = c.borrow_mut().as_mut() {
+                a.speed_limiter_win = Some(SpeedLimiterWinState {
+                    hwnd,
+                    enable_chk,
+                    kbps_edit,
+                });
+            }
+        });
+        bring_window_to_front(hwnd);
+    }
+}
+
+unsafe extern "system" fn speed_limiter_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_CTLCOLORSTATIC => {
+            let hdc = wparam as HDC;
+            SetBkColor(hdc, rgb(240, 240, 240));
+            SetTextColor(hdc, rgb(20, 20, 20));
+            BG_BRUSH.with(|b| b.get() as LRESULT)
+        }
+        WM_COMMAND => {
+            let id = wparam & 0xFFFF;
+            let preset_val = match id {
+                IDC_SLG_P1 => Some(256u64),
+                IDC_SLG_P2 => Some(512),
+                IDC_SLG_P3 => Some(1024),
+                IDC_SLG_P4 => Some(2048),
+                IDC_SLG_P5 => Some(5120),
+                _ => None,
+            };
+            if let Some(val) = preset_val {
+                let handles = APP.with(|c| {
+                    let opt = c.borrow();
+                    let sw = opt.as_ref()?.speed_limiter_win.as_ref()?;
+                    Some((sw.enable_chk, sw.kbps_edit))
+                });
+                if let Some((echk, kedit)) = handles {
+                    set_window_text(kedit, &val.to_string());
+                    SendMessageW(echk, BM_SETCHECK, BST_CHECKED as usize, 0);
+                }
+                return 0;
+            }
+            match id {
+                IDC_SLG_OK => {
+                    let handles = APP.with(|c| {
+                        let opt = c.borrow();
+                        let sw = opt.as_ref()?.speed_limiter_win.as_ref()?;
+                        Some((sw.enable_chk, sw.kbps_edit))
+                    });
+                    if let Some((echk, kedit)) = handles {
+                        let en = SendMessageW(echk, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
+                        let parsed = get_window_text(kedit).trim().parse::<u64>().unwrap_or(512).max(1);
+                        APP.with(|c| {
+                            if let Some(a) = c.borrow_mut().as_mut() {
+                                a.settings.speed_limiter.enabled = en;
+                                a.settings.speed_limiter.max_kb_per_sec = parsed;
+                                a.speed_limiter_win = None;
+                                a.sync_settings();
+                            }
+                        });
+                        DestroyWindow(hwnd);
+                        crate::ui::main_win::refresh_speed_limiter_ui();
+                    }
+                }
+                IDC_SLG_CANCEL => {
+                    SendMessageW(hwnd, WM_CLOSE, 0, 0);
+                }
+                _ => {}
+            }
+            0
+        }
+        WM_CLOSE => {
+            APP.with(|c| {
+                if let Some(a) = c.borrow_mut().as_mut() {
+                    a.speed_limiter_win = None;
                 }
             });
             DestroyWindow(hwnd);
