@@ -333,6 +333,7 @@ pub struct NativeApp {
     pub force_exit: bool,
     pub tray_notified_close: bool,
     pub last_tray_tip: String,
+    pub prevent_sleep_active: bool,
 }
 
 thread_local! {
@@ -453,6 +454,7 @@ impl NativeApp {
             force_exit: false,
             tray_notified_close: false,
             last_tray_tip: String::new(),
+            prevent_sleep_active: false,
         }
     }
 

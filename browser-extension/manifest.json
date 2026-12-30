@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Velocity Integration Module",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "description": "Catch browser downloads with cookies, add right-click Velocity menus, and show an IDM-style floating video bar with YouTube resolutions.",
   "icons": {
     "16": "icons/icon16.png",

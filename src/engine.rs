@@ -6,8 +6,8 @@ use chrono::Local;
 use futures_util::StreamExt;
 use percent_encoding::percent_decode_str;
 use reqwest::header::{
-    HeaderMap, HeaderValue, ACCEPT_RANGES, AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_LENGTH,
-    CONTENT_RANGE, CONTENT_TYPE, COOKIE, RANGE, REFERER, USER_AGENT,
+    HeaderMap, HeaderValue, ACCEPT_ENCODING, ACCEPT_RANGES, AUTHORIZATION, CONTENT_DISPOSITION,
+    CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, COOKIE, RANGE, REFERER, USER_AGENT,
 };
 use reqwest::{Client, Proxy, StatusCode};
 use std::collections::{HashMap, VecDeque};
@@ -132,6 +132,13 @@ impl DownloadManager {
         }
     }
 
+    pub fn pause_all(&self) {
+        let map = self.tasks.lock().unwrap();
+        for t in map.values() {
+            let _ = t.control_tx.send(ControlSignal::Pause);
+        }
+    }
+
     pub fn cancel(&self, id: Uuid) {
         let map = self.tasks.lock().unwrap();
         if let Some(t) = map.get(&id) {
@@ -226,11 +233,24 @@ impl DownloadManager {
 }
 
 pub fn build_client(settings: &AppSettings) -> Result<Client, String> {
+    build_client_inner(settings, false)
+}
+
+pub fn build_download_client(settings: &AppSettings) -> Result<Client, String> {
+    build_client_inner(settings, true)
+}
+
+fn build_client_inner(settings: &AppSettings, http1_only: bool) -> Result<Client, String> {
     let mut builder = Client::builder()
         .redirect(reqwest::redirect::Policy::limited(15))
         .connect_timeout(Duration::from_secs(20))
+        .read_timeout(Duration::from_secs(30))
         .pool_max_idle_per_host(32)
         .tcp_nodelay(true);
+    if http1_only {
+        // Like IDM, give each parallel segment its own independent TCP connection
+        builder = builder.http1_only();
+    }
 
     let p = &settings.proxy;
     match p.mode {
@@ -307,6 +327,7 @@ fn build_headers(
     extra: &ExtraRequestHeaders,
 ) -> HeaderMap {
     let mut headers = HeaderMap::new();
+    headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
     let custom_ua = settings.downloads.manual_user_agent.trim();
     let ua = extra
         .user_agent
@@ -962,13 +983,12 @@ async fn run_download_job(
     global_throttle: SharedThrottle,
     snapshot: Arc<Mutex<LiveSnapshot>>,
 ) -> Result<(), String> {
-    let client = build_client(&settings)?;
-
     let low_url = item.url.to_ascii_lowercase();
     let is_stream = item.yt_watch_url.is_some()
         || low_url.contains(".m3u8")
         || low_url.contains(".mpd");
     if is_stream {
+        let client = build_client(&settings)?;
         return run_ytdlp_download_job(
             item,
             settings,
@@ -979,6 +999,7 @@ async fn run_download_job(
         )
         .await;
     }
+    let client = build_download_client(&settings)?;
 
     let extra = ExtraRequestHeaders {
         referer: item.referer.clone(),
@@ -1229,8 +1250,8 @@ async fn run_download_job(
                         return Ok(());
                     }
 
-                    match stream.next().await {
-                        Some(Ok(chunk)) => {
+                    match tokio::time::timeout(Duration::from_secs(30), stream.next()).await {
+                        Ok(Some(Ok(chunk))) => {
                             let len = chunk.len() as u64;
                             if len > 0 {
                                 attempt = 0;
@@ -1276,11 +1297,15 @@ async fn run_download_job(
                                 last_tick = now;
                             }
                         }
-                        Some(Err(e)) => {
+                        Ok(Some(Err(e))) => {
                             stream_err = Some(format!("Stream error: {e}"));
                             break;
                         }
-                        None => break,
+                        Ok(None) => break,
+                        Err(_) => {
+                            stream_err = Some("Read timed out".to_string());
+                            break;
+                        }
                     }
                 }
 
@@ -1814,7 +1839,7 @@ async fn download_segment(
         let mut cursor = req_start;
         let mut transient_err: Option<String> = None;
 
-        while let Some(chunk_res) = stream.next().await {
+        loop {
             if *control_rx.borrow() != ControlSignal::Run {
                 return Ok(SegmentOutcome::Done);
             }
@@ -1827,6 +1852,15 @@ async fn download_segment(
                 }
                 return Ok(SegmentOutcome::Done);
             }
+
+            let chunk_res = match tokio::time::timeout(Duration::from_secs(30), stream.next()).await {
+                Ok(Some(res)) => res,
+                Ok(None) => break,
+                Err(_) => {
+                    transient_err = Some("Read timed out".to_string());
+                    break;
+                }
+            };
 
             match chunk_res {
                 Ok(chunk) => {
@@ -2193,6 +2227,17 @@ mod tests {
         assert_eq!(live.load(Ordering::Relaxed), 1);
         assert!(!try_retire_worker(&live));
         assert_eq!(live.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn test_headers_identity_and_download_client() {
+        let s = AppSettings::default();
+        let hdrs = build_headers("https://example.com/file.zip", &s, &ExtraRequestHeaders::default());
+        assert_eq!(
+            hdrs.get(ACCEPT_ENCODING).and_then(|v| v.to_str().ok()),
+            Some("identity")
+        );
+        assert!(build_download_client(&s).is_ok());
     }
 }
 

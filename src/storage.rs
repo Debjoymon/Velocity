@@ -495,6 +495,26 @@ pub fn set_launch_on_startup(enabled: bool) {
 #[cfg(not(windows))]
 pub fn set_launch_on_startup(_enabled: bool) {}
 
+#[cfg(windows)]
+pub fn set_prevent_system_sleep(active: bool) {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetThreadExecutionState(es_flags: u32) -> u32;
+    }
+    const ES_CONTINUOUS: u32 = 0x8000_0000;
+    const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+    unsafe {
+        SetThreadExecutionState(if active {
+            ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+        } else {
+            ES_CONTINUOUS
+        });
+    }
+}
+
+#[cfg(not(windows))]
+pub fn set_prevent_system_sleep(_active: bool) {}
+
 pub fn open_file(path: &Path) {
     let _ = open::that(path);
 }

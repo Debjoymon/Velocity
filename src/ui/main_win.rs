@@ -1,6 +1,7 @@
 use crate::model::{format_eta, format_rate, format_size, DownloadStatus};
 use crate::storage::{
     is_extension_installed_in_browser, open_file, open_folder, play_wav_sound, run_virus_scanner,
+    set_prevent_system_sleep,
 };
 use crate::ui::download_info_win::{open_download_info_window, update_download_info_probe};
 use crate::ui::extra_wins::{
@@ -1237,14 +1238,15 @@ fn dispatch_command(hwnd: HWND, cmd_id: usize) {
             }
             ID_ITEM_REMOVE | ID_ITEM_REMOVE_FILE => {
                 let del_file = cmd_id == ID_ITEM_REMOVE_FILE;
-                APP.with(|cell| {
+                let closed_hwnds: Vec<HWND> = APP.with(|cell| {
                     let mut opt = cell.borrow_mut();
                     let app = opt.as_mut().unwrap();
                     let ids = app.effective_selected_ids();
+                    let mut to_destroy = Vec::new();
                     for id in ids {
                         app.manager.cancel(id);
                         if let Some(pw) = app.progress_wins.remove(&id) {
-                            windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(pw.hwnd);
+                            to_destroy.push(pw.hwnd);
                         }
                         if let Some(pos) = app.downloads.iter().position(|d| d.id == id) {
                             let item = app.downloads.remove(pos);
@@ -1257,7 +1259,11 @@ fn dispatch_command(hwnd: HWND, cmd_id: usize) {
                     app.selected_id = None;
                     app.selected_ids.clear();
                     app.dirty = true;
+                    to_destroy
                 });
+                for h in closed_hwnds {
+                    windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(h);
+                }
                 refresh_main_list();
             }
             ID_ITEM_OPEN => {
@@ -1779,18 +1785,22 @@ unsafe extern "system" fn main_wnd_proc(
             }
 
             for (id, opts, path) in completed {
-                let show_comp = APP.with(|cell| {
+                let (closed_pw, show_comp) = APP.with(|cell| {
                     let mut opt = cell.borrow_mut();
                     let app = opt.as_mut().unwrap();
-                    if let Some(pw) = app.progress_wins.remove(&id) {
-                        windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(pw.hwnd);
-                    }
+                    let pw_h = app.progress_wins.remove(&id).map(|pw| pw.hwnd);
                     if app.settings.sounds.download_complete.enabled {
                         play_wav_sound(&app.settings.sounds.download_complete.file_path);
                     }
                     run_virus_scanner(&app.settings, &path);
-                    opts.show_complete_dialog && app.settings.downloads.show_complete_dialog
+                    (
+                        pw_h,
+                        opts.show_complete_dialog && app.settings.downloads.show_complete_dialog,
+                    )
                 });
+                if let Some(h) = closed_pw {
+                    windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(h);
+                }
                 if show_comp {
                     open_complete_window(hwnd, id);
                 }
@@ -1837,6 +1847,20 @@ unsafe extern "system" fn main_wnd_proc(
                 if let Some(tip) = new_tip {
                     update_tray_tip(hwnd, &tip);
                 }
+            }
+            let sleep_toggle = APP.with(|cell| {
+                let mut opt = cell.borrow_mut();
+                let app = opt.as_mut()?;
+                let any_active = app.downloads.iter().any(|d| d.status.is_active());
+                if any_active != app.prevent_sleep_active {
+                    app.prevent_sleep_active = any_active;
+                    Some(any_active)
+                } else {
+                    None
+                }
+            });
+            if let Some(active) = sleep_toggle {
+                set_prevent_system_sleep(active);
             }
             0
         }
@@ -1924,6 +1948,39 @@ unsafe extern "system" fn main_wnd_proc(
                 }
             });
             if should_exit {
+                let had_active = APP.with(|cell| {
+                    if let Some(app) = cell.borrow().as_ref() {
+                        let any = app.downloads.iter().any(|d| d.status.is_active());
+                        if any {
+                            app.manager.pause_all();
+                        }
+                        any
+                    } else {
+                        false
+                    }
+                });
+                if had_active {
+                    for _ in 0..3 {
+                        std::thread::sleep(std::time::Duration::from_millis(160));
+                        let still_active = APP.with(|cell| {
+                            if let Some(app) = cell.borrow_mut().as_mut() {
+                                let _ = app.poll_snapshots();
+                                app.downloads.iter().any(|d| d.status.is_active())
+                            } else {
+                                false
+                            }
+                        });
+                        if !still_active {
+                            break;
+                        }
+                    }
+                    APP.with(|cell| {
+                        if let Some(app) = cell.borrow().as_ref() {
+                            app.save_all();
+                        }
+                    });
+                }
+                set_prevent_system_sleep(false);
                 remove_tray_icon(hwnd);
                 windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
             } else {
@@ -1958,6 +2015,7 @@ unsafe extern "system" fn main_wnd_proc(
             0
         }
         WM_DESTROY => {
+            set_prevent_system_sleep(false);
             remove_tray_icon(hwnd);
             PostQuitMessage(0);
             0

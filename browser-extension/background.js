@@ -331,6 +331,10 @@ async function handleBrowserDownload(item, isFallback = false) {
   if (capturedDownloadIds.has(item.id) || inFlightDownloadIds.has(item.id)) return;
   const targetUrl = item.finalUrl || item.url;
   if (!isHttpUrl(targetUrl)) return;
+  const mimeLow = (item.mime || "").toLowerCase();
+  if (mimeLow.startsWith("text/html") || mimeLow.startsWith("application/xhtml")) {
+    return;
+  }
 
   // Claim synchronously before any await so onCreated + onDeterminingFilename don't race
   inFlightDownloadIds.add(item.id);
