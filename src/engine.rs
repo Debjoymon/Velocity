@@ -1216,6 +1216,7 @@ async fn run_download_job(
 
         let mut samples: VecDeque<(Instant, u64)> = VecDeque::new();
         samples.push_back((Instant::now(), downloaded));
+        let mut smoothed_rate = 0.0f64;
         let mut last_tick = Instant::now();
         let mut last_quota_flush: u64 = 0;
         let mut attempt: u32 = 0;
@@ -1412,10 +1413,11 @@ async fn run_download_job(
                                         break;
                                     }
                                 }
-                                let rate = compute_rate(&samples);
+                                let raw_rate = compute_rate(&samples);
+                                smoothed_rate = smooth_rate_ema(smoothed_rate, raw_rate);
                                 let eta = total_size.and_then(|sz| {
-                                    if rate > 1.0 && sz > downloaded {
-                                        Some(((sz - downloaded) as f64 / rate) as u64)
+                                    if smoothed_rate > 1.0 && sz > downloaded {
+                                        Some(((sz - downloaded) as f64 / smoothed_rate) as u64)
                                     } else {
                                         None
                                     }
@@ -1426,7 +1428,7 @@ async fn run_download_job(
 
                                 let mut snap = snapshot.lock().unwrap();
                                 snap.downloaded = downloaded;
-                                snap.transfer_rate_bps = rate;
+                                snap.transfer_rate_bps = smoothed_rate;
                                 snap.eta_secs = eta;
                                 snap.quota_delta_bytes += q_delta;
                                 if let Some(seg) = snap.segments.first_mut() {
@@ -1728,6 +1730,7 @@ async fn run_download_job(
 
     // Telemetry loop ticks every 100ms
     let mut samples: VecDeque<(Instant, u64)> = VecDeque::new();
+    let mut smoothed_rate = 0.0f64;
     let mut last_quota_flush: u64 = 0;
 
     loop {
@@ -1744,9 +1747,10 @@ async fn run_download_job(
                 break;
             }
         }
-        let rate = compute_rate(&samples);
-        let eta = if rate > 1.0 && total > dl {
-            Some(((total - dl) as f64 / rate) as u64)
+        let raw_rate = compute_rate(&samples);
+        smoothed_rate = smooth_rate_ema(smoothed_rate, raw_rate);
+        let eta = if smoothed_rate > 1.0 && total > dl {
+            Some(((total - dl) as f64 / smoothed_rate) as u64)
         } else {
             None
         };
@@ -1758,7 +1762,7 @@ async fn run_download_job(
         {
             let mut snap = snapshot.lock().unwrap();
             snap.downloaded = dl;
-            snap.transfer_rate_bps = rate;
+            snap.transfer_rate_bps = smoothed_rate;
             snap.eta_secs = eta;
             snap.segments = segs_copy;
             snap.quota_delta_bytes += q_delta;
@@ -2226,6 +2230,24 @@ fn worker_ramp_delay_ms(worker_id: usize) -> u64 {
         1..=3 => worker_id as u64 * 60,
         _ => (180 + (worker_id as u64 - 3) * 200).min(3000),
     }
+}
+
+fn smooth_rate_ema(prev: f64, raw: f64) -> f64 {
+    if raw <= 0.0 {
+        if prev < 1.0 {
+            0.0
+        } else {
+            prev * 0.70
+        }
+    } else if prev <= 0.0 {
+        raw
+    } else {
+        prev * 0.70 + raw * 0.30
+    }
+}
+
+fn ytdlp_concurrent_fragments(default_max_conn: u32) -> u32 {
+    default_max_conn.clamp(1, 16)
 }
 
 fn compute_rate(samples: &VecDeque<(Instant, u64)>) -> f64 {
@@ -2698,6 +2720,24 @@ mod tests {
         assert_eq!(worker_ramp_delay_ms(5), 580);
         assert_eq!(worker_ramp_delay_ms(31), 3000);
     }
+
+    #[test]
+    fn test_smooth_rate_ema() {
+        assert_eq!(smooth_rate_ema(0.0, 0.0), 0.0);
+        assert_eq!(smooth_rate_ema(0.0, 1000.0), 1000.0);
+        assert!((smooth_rate_ema(1000.0, 2000.0) - 1300.0).abs() < 1e-6);
+        assert!((smooth_rate_ema(1000.0, 0.0) - 700.0).abs() < 1e-6);
+        assert_eq!(smooth_rate_ema(0.5, 0.0), 0.0);
+    }
+
+    #[test]
+    fn test_ytdlp_concurrent_fragments() {
+        assert_eq!(ytdlp_concurrent_fragments(0), 1);
+        assert_eq!(ytdlp_concurrent_fragments(1), 1);
+        assert_eq!(ytdlp_concurrent_fragments(8), 8);
+        assert_eq!(ytdlp_concurrent_fragments(16), 16);
+        assert_eq!(ytdlp_concurrent_fragments(32), 16);
+    }
 }
 
 pub fn escape_ytdlp_output_path(path: &std::path::Path) -> String {
@@ -2877,11 +2917,12 @@ async fn run_ytdlp_download_job(
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
 
+    let concurrent_frags = ytdlp_concurrent_fragments(settings.connection.default_max_conn).to_string();
     cmd.arg("--newline")
         .arg("--progress")
         .arg("--no-playlist")
         .arg("--concurrent-fragments")
-        .arg("8")
+        .arg(&concurrent_frags)
         .arg("--progress-template")
         .arg("download:VEL|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s")
         .arg("-f")
