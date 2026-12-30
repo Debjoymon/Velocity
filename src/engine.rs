@@ -2738,6 +2738,213 @@ mod tests {
         assert_eq!(ytdlp_concurrent_fragments(16), 16);
         assert_eq!(ytdlp_concurrent_fragments(32), 16);
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_local_range_server_pause_resume_byte_exact() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let total_len: usize = 4 * 1024 * 1024;
+        let payload: Arc<Vec<u8>> = Arc::new(
+            (0..total_len)
+                .map(|i| ((i.wrapping_mul(31) ^ (i >> 7) ^ 0x5A) & 0xFF) as u8)
+                .collect(),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload_srv = payload.clone();
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let data = payload_srv.clone();
+                tokio::spawn(async move {
+                    let mut req_buf = Vec::with_capacity(2048);
+                    let mut tmp = [0u8; 1024];
+                    loop {
+                        match socket.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                req_buf.extend_from_slice(&tmp[..n]);
+                                if req_buf.windows(4).any(|w| w == b"\r\n\r\n")
+                                    || req_buf.len() > 8192
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&req_buf);
+                    let is_head = req.starts_with("HEAD ");
+                    let total = data.len() as u64;
+                    let mut range_hdr: Option<(u64, u64)> = None;
+                    for line in req.lines().skip(1) {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("range") {
+                                if let Some(spec) = v.trim().strip_prefix("bytes=") {
+                                    if let Some((s_str, e_str)) = spec.split_once('-') {
+                                        if let Ok(s) = s_str.trim().parse::<u64>() {
+                                            let e = if e_str.trim().is_empty() {
+                                                total.saturating_sub(1)
+                                            } else {
+                                                e_str
+                                                    .trim()
+                                                    .parse::<u64>()
+                                                    .unwrap_or(total.saturating_sub(1))
+                                                    .min(total.saturating_sub(1))
+                                            };
+                                            if s <= e && s < total {
+                                                range_hdr = Some((s, e));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let (start, end, status_line, content_range_hdr) = match range_hdr {
+                        Some((s, e)) => (
+                            s,
+                            e,
+                            "HTTP/1.1 206 Partial Content",
+                            format!("Content-Range: bytes {s}-{e}/{total}\r\n"),
+                        ),
+                        None => (
+                            0,
+                            total.saturating_sub(1),
+                            "HTTP/1.1 200 OK",
+                            String::new(),
+                        ),
+                    };
+                    let body_len = end - start + 1;
+                    let resp_hdr = format!(
+                        "{status_line}\r\nAccept-Ranges: bytes\r\n{content_range_hdr}Content-Length: {body_len}\r\nConnection: close\r\n\r\n"
+                    );
+                    if socket.write_all(resp_hdr.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    if is_head {
+                        return;
+                    }
+
+                    let mut pos = start as usize;
+                    let end_excl = (end + 1) as usize;
+                    while pos < end_excl {
+                        let chunk_end = (pos + 16 * 1024).min(end_excl);
+                        if socket.write_all(&data[pos..chunk_end]).await.is_err() {
+                            return;
+                        }
+                        pos = chunk_end;
+                        if end_excl - pos > 0 {
+                            tokio::time::sleep(Duration::from_millis(6)).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let handle = tokio::runtime::Handle::current();
+        let mgr = DownloadManager::new(handle);
+        let id = Uuid::new_v4();
+        let tmp_dir = std::env::temp_dir().join(format!("vel_range_test_{}", id.simple()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let save_path = tmp_dir.join("payload.bin");
+
+        let mut item = DownloadItem {
+            id,
+            url: format!("http://{addr}/payload.bin"),
+            final_url: None,
+            file_name: "payload.bin".to_string(),
+            save_path: save_path.clone(),
+            category: "General".to_string(),
+            description: String::new(),
+            total_size: None,
+            downloaded: 0,
+            status: DownloadStatus::Connecting,
+            resume_capable: true,
+            transfer_rate_bps: 0.0,
+            eta_secs: None,
+            last_try: Local::now(),
+            queue_name: None,
+            segments: Vec::new(),
+            speed_limit: crate::model::SpeedLimitConfig::default(),
+            completion_opts: crate::model::CompletionOptions::default(),
+            referer: None,
+            user_agent: None,
+            cookies: None,
+            auth_user: None,
+            auth_pass: None,
+            yt_watch_url: None,
+            yt_height: None,
+            yt_audio_only: false,
+            yt_itag: None,
+        };
+        let mut settings = AppSettings::default();
+        settings.connection.default_max_conn = 4;
+        settings.connection.auto_retry_enabled = false;
+
+        let mut pause_thresholds = [512 * 1024u64, 2 * 1024 * 1024u64].into_iter();
+        let mut next_pause = pause_thresholds.next();
+
+        let completed_ok = loop {
+            mgr.start_or_resume(item.clone(), settings.clone());
+            let mut paused_now = false;
+            let mut finished_snap: Option<LiveSnapshot> = None;
+            let deadline = Instant::now() + Duration::from_secs(30);
+
+            loop {
+                assert!(Instant::now() < deadline, "download test timed out");
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                for (tid, snap, is_fin) in mgr.poll_snapshots() {
+                    if tid != id {
+                        continue;
+                    }
+                    if !paused_now {
+                        if let Some(th) = next_pause {
+                            if snap.downloaded >= th && !is_fin {
+                                mgr.pause(id);
+                                paused_now = true;
+                                next_pause = pause_thresholds.next();
+                            }
+                        }
+                    }
+                    if is_fin {
+                        finished_snap = Some(snap);
+                        break;
+                    }
+                }
+                if finished_snap.is_some() {
+                    break;
+                }
+            }
+
+            let snap = finished_snap.unwrap();
+            item.segments = snap.segments;
+            item.downloaded = snap.downloaded;
+            item.total_size = snap.total_size;
+            item.resume_capable = snap.resume_capable;
+            item.status = snap.status.clone();
+
+            match snap.status {
+                DownloadStatus::Complete => break true,
+                DownloadStatus::Paused => continue,
+                other => panic!("unexpected download status: {other:?}"),
+            }
+        };
+
+        assert!(completed_ok);
+        assert!(next_pause.is_none(), "expected both pause/resume cycles to trigger");
+        let got = std::fs::read(&save_path).unwrap();
+        assert_eq!(got.len(), payload.len());
+        assert_eq!(got, *payload);
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }
 
 pub fn escape_ytdlp_output_path(path: &std::path::Path) -> String {
