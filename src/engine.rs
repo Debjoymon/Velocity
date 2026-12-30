@@ -2050,20 +2050,48 @@ async fn download_segment(
 
             match chunk_res {
                 Ok(chunk) => {
-                    let seg_end = {
-                        let segs = segs_shared.lock().unwrap();
-                        segs[idx].end
-                    };
-                    if cursor + write_buf.len() as u64 > seg_end {
+                    if !chunk.is_empty() {
+                        attempt = 0;
+                    }
+                    let mut src = &chunk[..];
+                    let mut completed = false;
+                    while !src.is_empty() {
+                        let space = WORKER_WRITE_BUF_BYTES.saturating_sub(write_buf.len());
+                        let take = src.len().min(space);
+                        write_buf.extend_from_slice(&src[..take]);
+                        src = &src[take..];
+
+                        if write_buf.len() >= WORKER_WRITE_BUF_BYTES
+                            || last_flush.elapsed() >= Duration::from_millis(WORKER_FLUSH_INTERVAL_MS)
+                        {
+                            let (flushed, done) = tokio::task::block_in_place(|| {
+                                flush_worker_buffer(
+                                    file,
+                                    part_path,
+                                    idx,
+                                    segs_shared,
+                                    session_bytes,
+                                    &mut cursor,
+                                    &mut write_buf,
+                                )
+                            })?;
+                            last_flush = Instant::now();
+                            if flushed > 0 {
+                                throttle.consume(flushed).await;
+                                global_throttle.consume(flushed).await;
+                            }
+                            if done {
+                                completed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if completed {
                         exit = StreamExit::Completed;
                         break;
                     }
-                    if !chunk.is_empty() {
-                        attempt = 0;
-                        write_buf.extend_from_slice(&chunk);
-                    }
-                    if write_buf.len() >= WORKER_WRITE_BUF_BYTES
-                        || last_flush.elapsed() >= Duration::from_millis(WORKER_FLUSH_INTERVAL_MS)
+                    if !write_buf.is_empty()
+                        && last_flush.elapsed() >= Duration::from_millis(WORKER_FLUSH_INTERVAL_MS)
                     {
                         let (flushed, done) = tokio::task::block_in_place(|| {
                             flush_worker_buffer(
